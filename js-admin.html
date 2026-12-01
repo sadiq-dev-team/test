@@ -1,0 +1,763 @@
+<script>
+(function () {
+  'use strict';
+
+  let activeSubTab = 'storage';
+  let isMasterNavOpen = false;
+
+  function render(root, navToken, forceRefresh) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'admin') return Promise.resolve();
+
+    const esc = window.ShuttleApp.esc;
+    const u = window.ShuttleApp.state.user;
+    const isAdmin = Boolean(u && u.role === 'ADMIN' && u.isAdmin === true);
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    if (!isAdmin && ['armada', 'manifest'].indexOf(activeSubTab) === -1) activeSubTab = 'armada';
+    else if (['storage', 'flags', 'armada', 'manifest', 'siswa', 'users'].indexOf(activeSubTab) === -1) activeSubTab = 'storage';
+
+    const cacheKey = 'master:' + mockRole;
+    const cached = !forceRefresh ? window.ShuttleApp.cache.get(cacheKey, 300000) : null;
+    if (cached) {
+      window.ShuttleApp.state.masterBundle = cached;
+      if (cached.manifestConfigs) window.ShuttleApp.state.manifestConfigs = cached.manifestConfigs;
+      paintAdminShell(root, cached, isAdmin);
+      return Promise.resolve();
+    }
+
+    if (forceRefresh) {
+      window.ShuttleApp.showPageLoader('Menyegarkan Master Data…', 'Mengambil data armada, siswa, dan pengguna');
+    }
+
+    return window.ShuttleApp.api('apiGetMasterData', mockRole).then(function (bundle) {
+      window.ShuttleApp.state.masterBundle = bundle;
+      window.ShuttleApp.state.settings = bundle.settings || {};
+      window.ShuttleApp.state.armadaRute = bundle.armadaRute || [];
+      if (bundle.manifestConfigs) window.ShuttleApp.state.manifestConfigs = bundle.manifestConfigs;
+      window.ShuttleApp.state.siswaLookup = (bundle.siswa || [])
+        .filter(function (s) { return window.ShuttleApp.toBool(s.Status_Aktif); })
+        .map(function (s) {
+          return {
+            nis: String(s.NIS),
+            namaSiswa: String(s.Nama_Siswa),
+            kelas: String(s.Kelas || ''),
+            idRutePagi: String(s.ID_Rute_Pagi || ''),
+            idRutePulang: String(s.ID_Rute_Pulang || ''),
+            urutanJemput: Number(s.Urutan_Jemput || 999)
+          };
+        });
+      if (bundle.storageDiagnostics) window.ShuttleApp.state.storageDiagnostics = bundle.storageDiagnostics;
+      window.ShuttleApp.cache.set(cacheKey, bundle);
+
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'admin') return;
+      paintAdminShell(root, bundle, isAdmin);
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'success', title: 'Master Data Diperbarui', autoCloseMs: 1800 });
+      }
+    }).catch(function (e) {
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'admin') return;
+      root.innerHTML = '<section class="card"><div class="banner banner-danger">' + esc(e.message) + '</div></section>';
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'danger', title: 'Gagal Memuat Master', desc: e.message, autoCloseMs: 2800 });
+      }
+    });
+  }
+
+  function paintAdminShell(root, bundle, isAdmin) {
+    const esc = window.ShuttleApp.esc;
+    const tabs = [];
+    if (isAdmin) {
+      tabs.push({ id: 'storage', label: 'Variabel ID', meta: 'Sheets & Drive' });
+      tabs.push({ id: 'flags', label: 'Sistem', meta: 'QR, Foto & GPS' });
+    }
+    tabs.push({ id: 'armada', label: 'Armada', meta: (bundle.armadaRute || []).length + ' rute' });
+    tabs.push({ id: 'manifest', label: 'Manifest', meta: (bundle.manifestConfigs || window.ShuttleApp.state.manifestConfigs || []).length + ' preset' });
+    if (isAdmin) {
+      tabs.push({ id: 'siswa', label: 'Siswa & QR', meta: (bundle.siswa || []).length + ' siswa' });
+      tabs.push({ id: 'users', label: 'Pengguna', meta: (bundle.users || []).length + ' akun' });
+    }
+
+    const activeTabObj = tabs.find(function (t) { return t.id === activeSubTab; }) || tabs[0];
+    const navButtonsHtml = tabs.map(function (t) {
+      return '<button type="button" class="master-nav-btn" data-adm-tab="' + t.id + '" aria-selected="' + (activeSubTab === t.id) + '">' + esc(t.label) + '</button>';
+    }).join('');
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<section class="master-collapsible" aria-label="Navigasi Pengaturan Master">' +
+        '<button type="button" class="master-collapsible-trigger" id="btn-master-nav-toggle" aria-expanded="' + isMasterNavOpen + '" aria-controls="master-nav-panel">' +
+          '<div class="master-collapsible-info">' +
+            '<span class="master-collapsible-eyebrow">Navigasi Master</span>' +
+            '<span class="master-collapsible-active">' + esc(activeTabObj.label + ' · ' + activeTabObj.meta) + '</span>' +
+          '</div>' +
+          '<span class="badge badge-neutral badge-xs" id="master-nav-badge">' + (isMasterNavOpen ? 'Tutup' : 'Pilih Menu') + '</span>' +
+          '<svg class="icon-sm master-collapsible-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>' +
+        '</button>' +
+        '<div id="master-nav-panel" class="master-collapsible-panel"' + (isMasterNavOpen ? '' : ' hidden') + '>' +
+          navButtonsHtml +
+        '</div>' +
+      '</section>' +
+      '<div id="adm-panel-body"></div>' +
+    '</div>';
+
+    const toggleBtn = document.getElementById('btn-master-nav-toggle');
+    const navPanel = document.getElementById('master-nav-panel');
+    const navBadge = document.getElementById('master-nav-badge');
+    if (toggleBtn && navPanel) {
+      toggleBtn.addEventListener('click', function () {
+        isMasterNavOpen = !isMasterNavOpen;
+        toggleBtn.setAttribute('aria-expanded', String(isMasterNavOpen));
+        navPanel.hidden = !isMasterNavOpen;
+        if (navBadge) navBadge.textContent = isMasterNavOpen ? 'Tutup' : 'Pilih Menu';
+      });
+    }
+
+    root.querySelectorAll('[data-adm-tab]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeSubTab = btn.getAttribute('data-adm-tab');
+        isMasterNavOpen = false;
+        paintAdminShell(root, bundle, isAdmin);
+      });
+    });
+
+    const body = document.getElementById('adm-panel-body');
+    if (activeSubTab === 'storage' && isAdmin) renderStoragePanel(body, bundle, root);
+    else if (activeSubTab === 'flags' && isAdmin) renderFlagsPanel(body, bundle);
+    else if (activeSubTab === 'manifest') renderManifestPanel(body, bundle, root, isAdmin);
+    else if (activeSubTab === 'siswa' && isAdmin) renderSiswaPanel(body, bundle, root);
+    else if (activeSubTab === 'users' && isAdmin) renderUsersPanel(body, bundle, root);
+    else renderArmadaPanel(body, bundle, root);
+  }
+
+  function renderManifestPanel(body, bundle, root, isAdmin) {
+    const esc = window.ShuttleApp.esc;
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const rutes = bundle.armadaRute || window.ShuttleApp.state.armadaRute || [];
+    const list = bundle.manifestConfigs || window.ShuttleApp.state.manifestConfigs || [];
+    const siswaByNis = {};
+    (bundle.siswa || []).forEach(function (s) { siswaByNis[String(s.NIS)] = String(s.Nama_Siswa || s.NIS); });
+
+    const cardsHtml = list.map(function (m) {
+      const r = rutes.find(function (x) { return String(x.ID_Rute) === String(m.idRute); });
+      const nisArr = Array.isArray(m.nisList) ? m.nisList : [];
+      const previewNames = nisArr.slice(0, 3).map(function (n) { return siswaByNis[n] || n; }).join(', ') + (nisArr.length > 3 ? ' +' + (nisArr.length - 3) + ' lainnya' : '');
+      return '<article class="data-card">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(m.labelManifest) + '</div>' +
+            '<div class="data-card-sub">' + esc(r ? (r.Nama_Rute + ' · ' + r.Nama_Mobil) : m.idRute) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs badge-brand">' + esc(m.sesi || 'KEDUANYA') + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Jumlah Siswa</span><span class="data-meta-val">' + nisArr.length + ' siswa</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Diperbarui</span><span class="data-meta-val">' + esc(m.updatedBy || 'Default') + '</span></div>' +
+        '</div>' +
+        '<div class="text-caption muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(previewNames || '-') + '</div>' +
+        '<div class="data-card-foot">' +
+          '<button type="button" class="btn btn-secondary btn-compact" data-edit-mnf="' + esc(m.idManifest) + '">Ubah</button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" data-del-mnf="' + esc(m.idManifest) + '" aria-label="Hapus manifest ' + esc(m.labelManifest) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<div class="toolbar-row"><h1 class="text-title-md" style="margin:0;">Konfigurasi Manifest Perjalanan (' + list.length + ')</h1>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="btn-adm-add-mnf"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Buat Manifest</span></button></div>' +
+      (list.length ? '<div class="data-card-grid">' + cardsHtml + '</div>' : '<div class="text-caption muted">Belum ada preset manifest perjalanan tersimpan.</div>') +
+    '</section>';
+
+    const refreshFromDialog = function (_saved, nextConfigs) {
+      bundle.manifestConfigs = nextConfigs;
+      if (window.ShuttleApp.state.currentTab === 'admin') paintAdminShell(root, bundle, isAdmin);
+    };
+
+    document.getElementById('btn-adm-add-mnf').addEventListener('click', function () {
+      window.ShuttleApp.openManifestConfigDialog(null, refreshFromDialog);
+    });
+
+    body.querySelectorAll('[data-edit-mnf]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-edit-mnf');
+        const found = list.find(function (m) { return String(m.idManifest) === id; });
+        if (found) window.ShuttleApp.openManifestConfigDialog(found, refreshFromDialog);
+      });
+    });
+
+    body.querySelectorAll('[data-del-mnf]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-del-mnf');
+        window.ShuttleApp.confirmDialog('Hapus Konfigurasi Manifest?', 'Preset manifest perjalanan ini akan dihapus dari daftar akses cepat.', 'Hapus', 'danger').then(function (ok) {
+          if (!ok) return;
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menghapus Manifest',
+            task: function () { return window.ShuttleApp.api('apiDeleteManifestConfig', id, mockRole); },
+            successTitle: 'Manifest Dihapus',
+            autoCloseMs: 2000
+          }).then(function (res) {
+            window.ShuttleApp.state.manifestConfigs = res.manifestConfigs || [];
+            bundle.manifestConfigs = window.ShuttleApp.state.manifestConfigs;
+            window.ShuttleApp.cache.invalidate('master');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+            paintAdminShell(root, bundle, isAdmin);
+          }).catch(function () {});
+        });
+      });
+    });
+  }
+
+  function renderStoragePanel(body, bundle, root) {
+    const esc = window.ShuttleApp.esc;
+    const diag = bundle.storageDiagnostics || {};
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<div>' +
+        '<h1 class="text-title-md" style="margin:0;">Variabel ID Google Sheets & Folder Drive</h1>' +
+        '<p class="text-body-xs muted" style="margin:var(--spacing-2xs) 0 0 0;">Override tersimpan di Script Properties tanpa mengubah kode <code>config.gs</code>.</p>' +
+      '</div>' +
+
+      '<div class="field">' +
+        '<label class="field-label" for="id-ss">ID Google Sheets (<code>SPREADSHEET_ID</code>) <span class="badge badge-neutral badge-xs">' + esc(diag.spreadsheetSource || 'config.gs') + '</span></label>' +
+        '<input class="input mono" id="id-ss" value="' + esc(diag.spreadsheetId || '') + '">' +
+      '</div>' +
+
+      '<div class="form-grid-2">' +
+        '<div class="field">' +
+          '<label class="field-label" for="id-qr">ID Folder Drive QR <span class="badge badge-neutral badge-xs">' + esc(diag.driveFolderQrSource || 'config.gs') + '</span></label>' +
+          '<input class="input mono" id="id-qr" value="' + esc(diag.driveFolderQrId || '') + '">' +
+        '</div>' +
+        '<div class="field">' +
+          '<label class="field-label" for="id-foto">ID Folder Drive Foto <span class="badge badge-neutral badge-xs">' + esc(diag.driveFolderFotoSource || 'config.gs') + '</span></label>' +
+          '<input class="input mono" id="id-foto" value="' + esc(diag.driveFolderFotoId || '') + '">' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="row-gap">' +
+        '<button type="button" class="btn btn-primary btn-sm" id="btn-save-ids">Simpan ID</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="btn-test-ids">Uji Koneksi</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="btn-setup-8tabs">Auto-Setup 8 Tab</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-ids">Reset Default</button>' +
+      '</div>' +
+      '<div id="storage-test-result"></div>' +
+    '</section>';
+
+    const readPayload = function () {
+      return {
+        spreadsheetId: document.getElementById('id-ss').value.trim(),
+        driveFolderQrId: document.getElementById('id-qr').value.trim(),
+        driveFolderFotoId: document.getElementById('id-foto').value.trim()
+      };
+    };
+
+    document.getElementById('btn-save-ids').addEventListener('click', function () {
+      const curToken = window.ShuttleApp.getNavToken();
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Menyimpan Variabel ID',
+        task: function () { return window.ShuttleApp.api('apiSaveStorageIds', readPayload()); },
+        successTitle: 'Variabel ID Disimpan',
+        autoCloseMs: 2000
+      }).then(function (newDiag) {
+        window.ShuttleApp.cache.resetAll('STORAGE_IDS_UPDATED');
+        bundle.storageDiagnostics = newDiag;
+        if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+        paintAdminShell(root, bundle, true);
+      }).catch(function () {});
+    });
+
+    document.getElementById('btn-test-ids').addEventListener('click', function () {
+      const box = document.getElementById('storage-test-result');
+      const curToken = window.ShuttleApp.getNavToken();
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Menguji Koneksi',
+        loadingDesc: 'Memeriksa Google Sheets & folder Drive…',
+        task: function () { return window.ShuttleApp.api('apiTestStorageConnection', readPayload()); },
+        successTitle: 'Uji Koneksi Selesai',
+        autoCloseMs: 1800
+      }).then(function (res) {
+        if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+        box.innerHTML = '<div class="col-gap">' +
+          '<div class="banner ' + (res.spreadsheet.ok ? 'banner-success' : 'banner-danger') + '"><strong>Sheets:</strong><span>' + esc(res.spreadsheet.name ? res.spreadsheet.name + ' — ' : '') + esc(res.spreadsheet.message) + '</span></div>' +
+          '<div class="banner ' + (res.qrFolder.ok ? 'banner-success' : 'banner-warning') + '"><strong>Folder QR:</strong><span>' + esc(res.qrFolder.message) + '</span></div>' +
+          '<div class="banner ' + (res.fotoFolder.ok ? 'banner-success' : 'banner-warning') + '"><strong>Folder Foto:</strong><span>' + esc(res.fotoFolder.message) + '</span></div>' +
+        '</div>';
+      }).catch(function () {});
+    });
+
+    document.getElementById('btn-setup-8tabs').addEventListener('click', function () {
+      window.ShuttleApp.confirmDialog(
+        'Jalankan Auto-Setup 8 Tab?',
+        'Skrip akan membentuk/melengkapi 8 tab database pada Spreadsheet aktif beserta data sampel jika masih kosong.',
+        'Jalankan Setup',
+        'primary'
+      ).then(function (ok) {
+        if (!ok) return;
+        const curToken = window.ShuttleApp.getNavToken();
+        window.ShuttleApp.runWithFeedback({
+          loadingTitle: 'Menyiapkan 8 Tab',
+          task: function () { return window.ShuttleApp.api('apiRunSetupDatabase', true); },
+          successTitle: 'Setup Selesai',
+          autoCloseMs: 2000
+        }).then(function () {
+          window.ShuttleApp.cache.resetAll('AUTO_SETUP_RUN');
+          if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+          render(root, curToken, true);
+        }).catch(function () {});
+      });
+    });
+
+    document.getElementById('btn-reset-ids').addEventListener('click', function () {
+      const curToken = window.ShuttleApp.getNavToken();
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Mereset ke Default',
+        task: function () { return window.ShuttleApp.api('apiSaveStorageIds', { resetToDefault: true }); },
+        successTitle: 'Override Dihapus',
+        autoCloseMs: 2000
+      }).then(function (newDiag) {
+        window.ShuttleApp.cache.resetAll('STORAGE_IDS_RESET');
+        bundle.storageDiagnostics = newDiag;
+        if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+        paintAdminShell(root, bundle, true);
+      }).catch(function () {});
+    });
+  }
+
+  function renderFlagsPanel(body, bundle) {
+    const esc = window.ShuttleApp.esc;
+    const s = bundle.settings || {};
+    const qrOn = window.ShuttleApp.toBool(s.ENABLE_QR_VERIFICATION);
+    const fotoOn = window.ShuttleApp.toBool(s.ENABLE_PHOTO_UPLOAD);
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<h1 class="text-title-md" style="margin:0;">Feature Flag & Parameter Sistem</h1>' +
+      '<div class="compact-row">' +
+        '<div class="compact-row-main"><strong>Scan QR Siswa (<code>ENABLE_QR_VERIFICATION</code>)</strong><div class="text-caption muted">Aktifkan untuk seluruh Driver (nonaktif = Mode Uji Admin).</div></div>' +
+        '<button type="button" class="switch-btn" role="switch" id="sw-qr" aria-checked="' + qrOn + '" aria-label="Toggle QR Verification"><span class="switch-track"><span class="switch-thumb"></span></span></button>' +
+      '</div>' +
+      '<div class="compact-row">' +
+        '<div class="compact-row-main"><strong>Upload Foto Bukti (<code>ENABLE_PHOTO_UPLOAD</code>)</strong><div class="text-caption muted">Aktifkan untuk seluruh Driver ke folder Drive Foto.</div></div>' +
+        '<button type="button" class="switch-btn" role="switch" id="sw-foto" aria-checked="' + fotoOn + '" aria-label="Toggle Photo Upload"><span class="switch-track"><span class="switch-thumb"></span></span></button>' +
+      '</div>' +
+      '<div class="form-grid-2">' +
+        '<div class="field"><label class="field-label" for="set-gps">Interval GPS (detik)</label><input class="input mono" id="set-gps" value="' + esc(s.GPS_INTERVAL_SECONDS || '30') + '"></div>' +
+        '<div class="field"><label class="field-label" for="set-coords">Koordinat Sekolah</label><input class="input mono" id="set-coords" value="' + esc(s.KOORDINAT_SEKOLAH || '-5.044500, 119.571671') + '"></div>' +
+      '</div>' +
+      '<div class="field"><label class="field-label" for="set-school-name">Nama Sekolah</label><input class="input" id="set-school-name" value="' + esc(s.NAMA_SEKOLAH || '') + '"></div>' +
+      '<div><button type="button" class="btn btn-primary btn-sm" id="btn-save-settings">Simpan Pengaturan</button></div>' +
+    '</section>';
+
+    ['sw-qr', 'sw-foto'].forEach(function (id) {
+      const sw = document.getElementById(id);
+      sw.addEventListener('click', function () {
+        sw.setAttribute('aria-checked', String(sw.getAttribute('aria-checked') !== 'true'));
+      });
+    });
+
+    document.getElementById('btn-save-settings').addEventListener('click', function () {
+      const updates = {
+        ENABLE_QR_VERIFICATION: document.getElementById('sw-qr').getAttribute('aria-checked') === 'true' ? 'TRUE' : 'FALSE',
+        ENABLE_PHOTO_UPLOAD: document.getElementById('sw-foto').getAttribute('aria-checked') === 'true' ? 'TRUE' : 'FALSE',
+        GPS_INTERVAL_SECONDS: document.getElementById('set-gps').value.trim() || '30',
+        KOORDINAT_SEKOLAH: document.getElementById('set-coords').value.trim(),
+        NAMA_SEKOLAH: document.getElementById('set-school-name').value.trim()
+      };
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Menyimpan Pengaturan',
+        task: function () { return window.ShuttleApp.api('apiSaveSettings', updates); },
+        successTitle: 'Pengaturan Disimpan',
+        autoCloseMs: 2000
+      }).then(function (newSet) {
+        window.ShuttleApp.cache.resetAll('SETTINGS_UPDATED');
+        bundle.settings = newSet;
+        window.ShuttleApp.state.settings = newSet;
+        if (newSet.NAMA_SEKOLAH) {
+          window.ShuttleApp.state.schoolName = newSet.NAMA_SEKOLAH;
+          const hdrSchool = document.getElementById('hdr-school-name');
+          if (hdrSchool) hdrSchool.textContent = newSet.NAMA_SEKOLAH;
+        }
+      }).catch(function () {});
+    });
+  }
+
+  function renderArmadaPanel(body, bundle, root) {
+    const esc = window.ShuttleApp.esc;
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const list = bundle.armadaRute || [];
+    const cardsHtml = list.map(function (a) {
+      const active = window.ShuttleApp.toBool(a.Status_Aktif);
+      return '<article class="data-card">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(a.Nama_Rute) + '</div>' +
+            '<div class="data-card-sub mono">' + esc(a.ID_Rute) + ' · ' + esc(a.ID_Mobil) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs ' + (active ? 'badge-success' : 'badge-neutral') + '">' + (active ? 'Aktif' : 'Off') + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Armada</span><span class="data-meta-val">' + esc(a.Nama_Mobil) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Plat / Kap</span><span class="data-meta-val">' + esc(a.Plat_Nomor + ' (' + a.Kapasitas + ')') + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Driver</span><span class="data-meta-val">' + esc(a.Email_Driver_Default || '-') + '</span></div>' +
+        '</div>' +
+        '<div class="data-card-foot">' +
+          '<button type="button" class="btn btn-secondary btn-compact" data-edit-rute="' + esc(a.ID_Rute) + '">Ubah</button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" data-del-rute="' + esc(a.ID_Rute) + '" aria-label="Hapus rute ' + esc(a.ID_Rute) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<div class="toolbar-row"><h1 class="text-title-md" style="margin:0;">Master Armada & Rute (' + list.length + ')</h1><button type="button" class="btn btn-primary btn-sm" id="btn-add-rute"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Tambah Rute</span></button></div>' +
+      (list.length
+        ? '<div class="data-card-grid">' + cardsHtml + '</div>'
+        : '<div class="text-caption muted">Belum ada data rute.</div>') +
+    '</section>';
+
+    const openModal = function (existing) {
+      const a = existing || { ID_Rute: '', Nama_Rute: '', ID_Mobil: 'MBL-01', Plat_Nomor: '', Nama_Mobil: '', Kapasitas: 12, Email_Driver_Default: '', Status_Aktif: 'TRUE' };
+      window.ShuttleApp.showDialog({
+        title: existing ? 'Ubah Rute ' + a.ID_Rute : 'Tambah Rute / Armada',
+        html: '<div class="col-gap">' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="m-idrute">ID Rute</label><input class="input mono" id="m-idrute" value="' + esc(a.ID_Rute) + '" placeholder="RT-04"' + (existing ? ' readonly' : '') + '></div>' +
+            '<div class="field"><label class="field-label" for="m-idmobil">ID Mobil</label><input class="input mono" id="m-idmobil" value="' + esc(a.ID_Mobil) + '"></div>' +
+          '</div>' +
+          '<div class="field"><label class="field-label" for="m-namarute">Nama Rute</label><input class="input" id="m-namarute" value="' + esc(a.Nama_Rute) + '"></div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="m-namamobil">Nama Mobil</label><input class="input" id="m-namamobil" value="' + esc(a.Nama_Mobil) + '"></div>' +
+            '<div class="field"><label class="field-label" for="m-plat">Plat Nomor</label><input class="input" id="m-plat" value="' + esc(a.Plat_Nomor) + '"></div>' +
+          '</div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="m-kap">Kapasitas</label><input class="input" id="m-kap" type="number" value="' + esc(a.Kapasitas) + '"></div>' +
+            '<div class="field"><label class="field-label" for="m-drv">Email Driver</label><input class="input" id="m-drv" value="' + esc(a.Email_Driver_Default) + '"></div>' +
+          '</div>' +
+        '</div>',
+        actions: [
+          { label: 'Batal', className: 'btn-secondary' },
+          {
+            label: 'Simpan',
+            className: 'btn-primary',
+            onClick: function () {
+              const payload = {
+                ID_Rute: document.getElementById('m-idrute').value.trim(),
+                ID_Mobil: document.getElementById('m-idmobil').value.trim(),
+                Nama_Rute: document.getElementById('m-namarute').value.trim(),
+                Nama_Mobil: document.getElementById('m-namamobil').value.trim(),
+                Plat_Nomor: document.getElementById('m-plat').value.trim(),
+                Kapasitas: document.getElementById('m-kap').value,
+                Email_Driver_Default: document.getElementById('m-drv').value.trim(),
+                Status_Aktif: existing ? existing.Status_Aktif : 'TRUE'
+              };
+              if (!payload.ID_Mobil || !payload.Nama_Rute) {
+                window.ShuttleApp.setDialogError('ID Mobil dan Nama Rute wajib diisi.');
+                return;
+              }
+              window.ShuttleApp.closeDialog();
+              const curToken = window.ShuttleApp.getNavToken();
+              window.ShuttleApp.runWithFeedback({
+                loadingTitle: 'Menyimpan Rute',
+                task: function () { return window.ShuttleApp.api('apiSaveArmadaRute', payload, mockRole); },
+                successTitle: 'Rute Tersimpan',
+                autoCloseMs: 2000
+              }).then(function () {
+                window.ShuttleApp.cache.resetAll('ARMADA_UPDATED');
+                if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+                return render(root, curToken, true);
+              }).catch(function () {});
+            }
+          }
+        ]
+      });
+    };
+
+    document.getElementById('btn-add-rute').addEventListener('click', function () { openModal(null); });
+    body.querySelectorAll('[data-edit-rute]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-edit-rute');
+        const found = list.find(function (x) { return x.ID_Rute === id; });
+        if (found) openModal(found);
+      });
+    });
+    body.querySelectorAll('[data-del-rute]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-del-rute');
+        window.ShuttleApp.confirmDialog('Hapus Rute ' + id + '?', 'Rute akan dihapus dari daftar armada.', 'Hapus', 'danger').then(function (ok) {
+          if (!ok) return;
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menghapus Rute',
+            task: function () { return window.ShuttleApp.api('apiDeleteArmadaRute', id, mockRole); },
+            successTitle: 'Rute Dihapus',
+            autoCloseMs: 2000
+          }).then(function () {
+            window.ShuttleApp.cache.resetAll('ARMADA_DELETED');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+            return render(root, curToken, true);
+          }).catch(function () {});
+        });
+      });
+    });
+  }
+
+  function renderSiswaPanel(body, bundle, root) {
+    const esc = window.ShuttleApp.esc;
+    const list = bundle.siswa || [];
+    const cardsHtml = list.map(function (s) {
+      return '<article class="data-card">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(s.Nama_Siswa) + '</div>' +
+            '<div class="data-card-sub">' + esc(s.Kelas) + ' · NIS <span class="mono">' + esc(s.NIS) + '</span></div>' +
+          '</div>' +
+          '<span class="badge badge-xs ' + (s.QR_File_ID ? 'badge-success' : 'badge-neutral') + '">' + (s.QR_File_ID ? 'QR Drive' : esc(s.QR_Token || 'Siap')) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Kode Ortu</span><span class="data-meta-val mono">' + esc(s.Kode_Unik_Ortu) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Rute</span><span class="data-meta-val">' + esc(s.ID_Rute_Pagi + ' / ' + s.ID_Rute_Pulang) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">WA Ortu</span><span class="data-meta-val mono">' + esc(s.No_WA_Ortu || '-') + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Urutan</span><span class="data-meta-val">#' + esc(s.Urutan_Jemput || '1') + '</span></div>' +
+        '</div>' +
+        '<div class="data-card-foot">' +
+          '<button type="button" class="btn btn-secondary btn-compact" data-edit-siswa="' + esc(s.NIS) + '">Ubah</button>' +
+          '<button type="button" class="btn btn-secondary btn-compact" data-qr-one="' + esc(s.NIS) + '">QR</button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" data-del-siswa="' + esc(s.NIS) + '" aria-label="Hapus siswa ' + esc(s.Nama_Siswa) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<div class="toolbar-row">' +
+        '<h1 class="text-title-md" style="margin:0;">Siswa & Kartu QR (' + list.length + ')</h1>' +
+        '<div class="row-gap">' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-gen-all-qr"><svg class="icon-sm" aria-hidden="true"><use href="#i-qr"></use></svg><span>Cetak Semua QR</span></button>' +
+          '<button type="button" class="btn btn-primary btn-sm" id="btn-add-siswa"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Tambah Siswa</span></button>' +
+        '</div>' +
+      '</div>' +
+      (list.length
+        ? '<div class="data-card-grid">' + cardsHtml + '</div>'
+        : '<div class="text-caption muted">Belum ada data siswa.</div>') +
+    '</section>';
+
+    document.getElementById('btn-gen-all-qr').addEventListener('click', function () {
+      window.ShuttleVerify.openBatchQrCardsDialog([]);
+    });
+
+    body.querySelectorAll('[data-qr-one]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        window.ShuttleVerify.openBatchQrCardsDialog([btn.getAttribute('data-qr-one')]);
+      });
+    });
+
+    const openStudentModal = function (existing) {
+      const s = existing || { NIS: '', Kode_Unik_Ortu: '', Nama_Siswa: '', Kelas: '', ID_Rute_Pagi: 'RT-01', ID_Rute_Pulang: 'RT-01', Urutan_Jemput: 1, Alamat_Singkat: '', Koordinat_Rumah: '', No_WA_Ortu: '', QR_Token: '', QR_File_ID: '' };
+      window.ShuttleApp.showDialog({
+        title: existing ? 'Ubah Siswa ' + s.NIS : 'Tambah Siswa',
+        html: '<div class="col-gap">' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="s-nis">NIS</label><input class="input mono" id="s-nis" value="' + esc(s.NIS) + '"' + (existing ? ' readonly' : '') + '></div>' +
+            '<div class="field"><label class="field-label" for="s-kode">Kode Unik Ortu</label><input class="input mono" id="s-kode" value="' + esc(s.Kode_Unik_Ortu) + '" placeholder="Otomatis jika kosong"></div>' +
+          '</div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="s-nama">Nama Siswa</label><input class="input" id="s-nama" value="' + esc(s.Nama_Siswa) + '"></div>' +
+            '<div class="field"><label class="field-label" for="s-kelas">Kelas</label><input class="input" id="s-kelas" value="' + esc(s.Kelas) + '"></div>' +
+          '</div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="s-rp">ID Rute Pagi</label><input class="input mono" id="s-rp" value="' + esc(s.ID_Rute_Pagi) + '"></div>' +
+            '<div class="field"><label class="field-label" for="s-rpl">ID Rute Pulang</label><input class="input mono" id="s-rpl" value="' + esc(s.ID_Rute_Pulang) + '"></div>' +
+          '</div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="s-urutan">Urutan Jemput</label><input class="input" id="s-urutan" type="number" value="' + esc(s.Urutan_Jemput) + '"></div>' +
+            '<div class="field"><label class="field-label" for="s-wa">No WA Ortu (628…)</label><input class="input mono" id="s-wa" value="' + esc(s.No_WA_Ortu) + '"></div>' +
+          '</div>' +
+          '<div class="field"><label class="field-label" for="s-alamat">Alamat Singkat</label><input class="input" id="s-alamat" value="' + esc(s.Alamat_Singkat) + '"></div>' +
+        '</div>',
+        actions: [
+          { label: 'Batal', className: 'btn-secondary' },
+          {
+            label: 'Simpan',
+            className: 'btn-primary',
+            onClick: function () {
+              const payload = {
+                NIS: document.getElementById('s-nis').value.trim(),
+                Kode_Unik_Ortu: document.getElementById('s-kode').value.trim(),
+                Nama_Siswa: document.getElementById('s-nama').value.trim(),
+                Kelas: document.getElementById('s-kelas').value.trim(),
+                ID_Rute_Pagi: document.getElementById('s-rp').value.trim(),
+                ID_Rute_Pulang: document.getElementById('s-rpl').value.trim(),
+                Urutan_Jemput: document.getElementById('s-urutan').value,
+                No_WA_Ortu: document.getElementById('s-wa').value.trim(),
+                Alamat_Singkat: document.getElementById('s-alamat').value.trim(),
+                Koordinat_Rumah: s.Koordinat_Rumah || '',
+                QR_Token: s.QR_Token || '',
+                QR_File_ID: s.QR_File_ID || '',
+                Status_Aktif: existing ? existing.Status_Aktif : 'TRUE'
+              };
+              if (!payload.NIS || !payload.Nama_Siswa) {
+                window.ShuttleApp.setDialogError('NIS dan Nama Siswa wajib diisi.');
+                return;
+              }
+              window.ShuttleApp.closeDialog();
+              const curToken = window.ShuttleApp.getNavToken();
+              window.ShuttleApp.runWithFeedback({
+                loadingTitle: 'Menyimpan Siswa',
+                task: function () { return window.ShuttleApp.api('apiSaveStudent', payload); },
+                successTitle: 'Siswa Tersimpan',
+                autoCloseMs: 2000
+              }).then(function () {
+                window.ShuttleApp.cache.resetAll('SISWA_UPDATED');
+                if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+                return render(root, curToken, true);
+              }).catch(function () {});
+            }
+          }
+        ]
+      });
+    };
+
+    document.getElementById('btn-add-siswa').addEventListener('click', function () { openStudentModal(null); });
+    body.querySelectorAll('[data-edit-siswa]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nis = btn.getAttribute('data-edit-siswa');
+        const found = list.find(function (x) { return String(x.NIS) === nis; });
+        if (found) openStudentModal(found);
+      });
+    });
+    body.querySelectorAll('[data-del-siswa]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nis = btn.getAttribute('data-del-siswa');
+        window.ShuttleApp.confirmDialog('Hapus Siswa NIS ' + nis + '?', 'Data siswa akan dihapus dari daftar antar-jemput.', 'Hapus', 'danger').then(function (ok) {
+          if (!ok) return;
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menghapus Siswa',
+            task: function () { return window.ShuttleApp.api('apiDeleteStudent', nis); },
+            successTitle: 'Siswa Dihapus',
+            autoCloseMs: 2000
+          }).then(function () {
+            window.ShuttleApp.cache.resetAll('SISWA_DELETED');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+            return render(root, curToken, true);
+          }).catch(function () {});
+        });
+      });
+    });
+  }
+
+  function renderUsersPanel(body, bundle, root) {
+    const esc = window.ShuttleApp.esc;
+    const list = bundle.users || [];
+    const cardsHtml = list.map(function (u) {
+      const active = window.ShuttleApp.toBool(u.Status_Aktif);
+      return '<article class="data-card">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(u.Nama) + '</div>' +
+            '<div class="data-card-sub">' + esc(u.Email_Sekolah) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs badge-brand">' + esc(u.Role) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Armada Default</span><span class="data-meta-val mono">' + esc(u.ID_Armada_Default || '-') + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Status</span><span class="data-meta-val">' + (active ? 'Aktif' : 'Nonaktif') + '</span></div>' +
+        '</div>' +
+        '<div class="data-card-foot">' +
+          '<button type="button" class="btn btn-secondary btn-compact" data-edit-user="' + esc(u.Email_Sekolah) + '">Ubah</button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" data-del-user="' + esc(u.Email_Sekolah) + '" aria-label="Hapus user ' + esc(u.Email_Sekolah) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    body.innerHTML = '<section class="card col-gap">' +
+      '<div class="toolbar-row"><h1 class="text-title-md" style="margin:0;">Pengguna Internal (' + list.length + ')</h1><button type="button" class="btn btn-primary btn-sm" id="btn-add-user"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Tambah User</span></button></div>' +
+      (list.length
+        ? '<div class="data-card-grid">' + cardsHtml + '</div>'
+        : '<div class="text-caption muted">Belum ada pengguna.</div>') +
+    '</section>';
+
+    const openUserModal = function (existing) {
+      const u = existing || { Email_Sekolah: '', Nama: '', Role: 'DRIVER', ID_Armada_Default: '', Status_Aktif: 'TRUE' };
+      const roleOpts = [
+        { value: 'ADMIN', label: 'ADMIN' },
+        { value: 'MANAGER', label: 'MANAGER' },
+        { value: 'DRIVER', label: 'DRIVER' },
+        { value: 'GURU', label: 'GURU' }
+      ];
+      window.ShuttleApp.showDialog({
+        title: existing ? 'Ubah Pengguna Internal' : 'Tambah Pengguna Internal',
+        html: '<div class="col-gap">' +
+          '<div class="field"><label class="field-label" for="u-email">Email Workspace</label><input class="input" id="u-email" value="' + esc(u.Email_Sekolah) + '" placeholder="nama@sadiq.sch.id"' + (existing ? ' readonly' : '') + '></div>' +
+          '<div class="field"><label class="field-label" for="u-nama">Nama Lengkap</label><input class="input" id="u-nama" value="' + esc(u.Nama) + '"></div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field"><label class="field-label" for="u-role">Role</label>' + window.ShuttleApp.renderSelect({ id: 'u-role', value: u.Role || 'DRIVER', options: roleOpts }) + '</div>' +
+            '<div class="field"><label class="field-label" for="u-arm">Armada Default</label><input class="input mono" id="u-arm" value="' + esc(u.ID_Armada_Default) + '" placeholder="MBL-01"></div>' +
+          '</div>' +
+        '</div>',
+        actions: [
+          { label: 'Batal', className: 'btn-secondary' },
+          {
+            label: 'Simpan',
+            className: 'btn-primary',
+            onClick: function () {
+              const payload = {
+                Email_Sekolah: document.getElementById('u-email').value.trim().toLowerCase(),
+                Nama: document.getElementById('u-nama').value.trim(),
+                Role: window.ShuttleApp.getSelectValue('u-role'),
+                ID_Armada_Default: document.getElementById('u-arm').value.trim(),
+                Status_Aktif: existing ? existing.Status_Aktif : 'TRUE'
+              };
+              if (!payload.Email_Sekolah || payload.Email_Sekolah.indexOf('@') === -1) {
+                window.ShuttleApp.setDialogError('Email sekolah wajib valid dan mengandung @.');
+                return;
+              }
+              window.ShuttleApp.closeDialog();
+              const curToken = window.ShuttleApp.getNavToken();
+              window.ShuttleApp.runWithFeedback({
+                loadingTitle: 'Menyimpan Pengguna',
+                task: function () { return window.ShuttleApp.api('apiSaveUser', payload); },
+                successTitle: 'Pengguna Tersimpan',
+                autoCloseMs: 2000
+              }).then(function () {
+                window.ShuttleApp.cache.resetAll('USER_UPDATED');
+                if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+                return render(root, curToken, true);
+              }).catch(function () {});
+            }
+          }
+        ]
+      });
+    };
+
+    document.getElementById('btn-add-user').addEventListener('click', function () { openUserModal(null); });
+    body.querySelectorAll('[data-edit-user]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const email = btn.getAttribute('data-edit-user');
+        const found = list.find(function (x) { return String(x.Email_Sekolah) === email; });
+        if (found) openUserModal(found);
+      });
+    });
+    body.querySelectorAll('[data-del-user]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const email = btn.getAttribute('data-del-user');
+        window.ShuttleApp.confirmDialog('Hapus Pengguna ' + email + '?', 'Akses akun ini ke portal internal akan dicabut.', 'Hapus', 'danger').then(function (ok) {
+          if (!ok) return;
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menghapus Pengguna',
+            task: function () { return window.ShuttleApp.api('apiDeleteUser', email); },
+            successTitle: 'Pengguna Dihapus',
+            autoCloseMs: 2000
+          }).then(function () {
+            window.ShuttleApp.cache.resetAll('USER_DELETED');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'admin') return;
+            return render(root, curToken, true);
+          }).catch(function () {});
+        });
+      });
+    });
+  }
+
+  window.ShuttleAdmin = {
+    render: render
+  };
+})();
+</script>

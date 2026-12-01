@@ -1,0 +1,366 @@
+<script>
+(function () {
+  'use strict';
+
+  let activeReportType = 'daily_student_log';
+  let reportReqSeq = 0;
+
+  const filterState = {
+    startDate: '',
+    endDate: '',
+    idMobil: '',
+    sesi: '',
+    tanggal: '',
+    kelas: '',
+    statusSiswa: '',
+    monthNum: '',
+    yearNum: ''
+  };
+
+  function ensureFilterDefaults() {
+    const today = window.ShuttleApp.todayIsoLocal();
+    const curYear = today.slice(0, 4);
+    const curMonth = today.slice(5, 7);
+    if (!filterState.tanggal) filterState.tanggal = today;
+    if (!filterState.startDate) filterState.startDate = today.slice(0, 8) + '01';
+    if (!filterState.endDate) filterState.endDate = today;
+    if (!filterState.monthNum) filterState.monthNum = curMonth;
+    if (!filterState.yearNum) filterState.yearNum = curYear;
+  }
+
+  function getMobilOptions() {
+    const opts = [{ value: '', label: 'Semua Armada' }];
+    const seen = {};
+    (window.ShuttleApp.state.armadaRute || []).forEach(function (a) {
+      const id = String(a.ID_Mobil || '').trim();
+      if (id && !seen[id]) {
+        seen[id] = true;
+        opts.push({ value: id, label: (a.Nama_Mobil || id) + ' (' + id + ')' });
+      }
+    });
+    return opts;
+  }
+
+  function getKelasOptions() {
+    const opts = [{ value: '', label: 'Semua Kelas' }];
+    const set = {};
+    (window.ShuttleApp.state.siswaLookup || []).forEach(function (s) {
+      const k = String(s.kelas || '').trim();
+      if (k) set[k] = true;
+    });
+    Object.keys(set).sort().forEach(function (k) {
+      opts.push({ value: k, label: k });
+    });
+    return opts;
+  }
+
+  function statusBadgeClass(val) {
+    const u = String(val || '').toUpperCase();
+    if (u.indexOf('TURUN') !== -1 || u.indexOf('SELESAI') !== -1 || u === '100%') return 'badge-success';
+    if (u.indexOf('NAIK') !== -1 || u.indexOf('BERJALAN') !== -1) return 'badge-brand';
+    if (u.indexOf('BATAL') !== -1 || u.indexOf('IZIN') !== -1) return 'badge-warning';
+    return 'badge-neutral';
+  }
+
+  function buildReportCardHtml(row) {
+    const esc = window.ShuttleApp.esc;
+    if (activeReportType === 'trip_history') {
+      return '<article class="data-card rep-card-item">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(row[2]) + '</div>' +
+            '<div class="data-card-sub">' + esc(row[3]) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs ' + statusBadgeClass(row[8]) + '">' + esc(row[8]) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Tanggal / Sesi</span><span class="data-meta-val">' + esc(row[0] + ' · ' + row[1]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Durasi</span><span class="data-meta-val">' + esc(row[7]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Berangkat / Tiba</span><span class="data-meta-val mono">' + esc(row[5] + ' - ' + row[6]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Driver</span><span class="data-meta-val">' + esc(row[4]) + '</span></div>' +
+        '</div>' +
+      '</article>';
+    }
+    if (activeReportType === 'monthly_recap') {
+      return '<article class="data-card rep-card-item">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(row[1]) + '</div>' +
+            '<div class="data-card-sub">' + esc(row[2]) + ' · NIS ' + esc(row[0]) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs badge-brand">' + esc(row[6]) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Sesi Pagi</span><span class="data-meta-val">' + esc(row[3]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Sesi Pulang</span><span class="data-meta-val">' + esc(row[4]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Izin / Batal</span><span class="data-meta-val">' + esc(row[5]) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Kehadiran</span><span class="data-meta-val">' + esc(row[6]) + '</span></div>' +
+        '</div>' +
+      '</article>';
+    }
+    return '<article class="data-card rep-card-item">' +
+      '<div class="data-card-head">' +
+        '<div class="data-card-titles">' +
+          '<div class="data-card-title">' + esc(row[3]) + '</div>' +
+          '<div class="data-card-sub">' + esc(row[4]) + ' · NIS ' + esc(row[2]) + '</div>' +
+        '</div>' +
+        '<span class="badge badge-xs ' + statusBadgeClass(row[5]) + '">' + esc(row[5]) + '</span>' +
+      '</div>' +
+      '<div class="data-card-meta">' +
+        '<div class="data-meta-item"><span class="data-meta-label">Tanggal / Sesi</span><span class="data-meta-val">' + esc(row[0] + ' · ' + row[1]) + '</span></div>' +
+        '<div class="data-meta-item"><span class="data-meta-label">Naik / Turun</span><span class="data-meta-val mono">' + esc(row[6] + ' / ' + row[7]) + '</span></div>' +
+        '<div class="data-meta-item"><span class="data-meta-label">Verifikasi</span><span class="data-meta-val">' + esc(row[8]) + '</span></div>' +
+        '<div class="data-meta-item"><span class="data-meta-label">Petugas</span><span class="data-meta-val">' + esc(row[9]) + '</span></div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function paintReportOutput(rep) {
+    const out = document.getElementById('rep-output-box');
+    if (!out || !rep) return;
+    const esc = window.ShuttleApp.esc;
+    const rows = rep.rows || [];
+    const cardsHtml = rows.map(buildReportCardHtml).join('');
+    const ths = (rep.columns || []).map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('');
+    const trs = rows.map(function (row) {
+      return '<tr>' + row.map(function (cell, idx) {
+        return '<td data-label="' + esc(rep.columns[idx] || '') + '">' + esc(cell) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+
+    out.innerHTML = '<div class="col-gap">' +
+      '<div class="toolbar-row">' +
+        '<div class="row-gap">' +
+          '<img src="' + esc(window.ShuttleApp.SCHOOL_LOGO_URL) + '" alt="Logo SADIQ" class="school-logo print-only">' +
+          '<h2 class="text-title-md" style="margin:0;">' + esc(rep.title) + '</h2>' +
+        '</div>' +
+        '<span class="badge badge-neutral badge-xs">' + rows.length + ' data</span>' +
+      '</div>' +
+      '<div class="no-print">' +
+        (rows.length
+          ? '<div class="data-card-grid" id="rep-cards">' + cardsHtml + '</div>'
+          : '<div class="text-caption muted">Tidak ada data pada filter yang dipilih.</div>') +
+      '</div>' +
+      '<div class="table-wrapper print-only">' +
+        '<table class="data-table responsive-cards-table">' +
+          '<thead><tr>' + ths + '</tr></thead>' +
+          '<tbody>' + (trs || '<tr><td colspan="' + rep.columns.length + '" class="muted">Tidak ada data.</td></tr>') + '</tbody>' +
+        '</table>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function buildContextualFilterHtml() {
+    ensureFilterDefaults();
+    const sesiOpts = [
+      { value: '', label: 'Semua Sesi' },
+      { value: 'PAGI', label: 'Penjemputan (Pagi)' },
+      { value: 'PULANG', label: 'Pengantaran (Pulang)' }
+    ];
+
+    if (activeReportType === 'trip_history') {
+      return '<div class="rep-filter-grid">' +
+        '<div class="filter-field"><span class="field-label">Dari Tanggal</span>' +
+          window.ShuttleApp.renderDatePicker({ id: 'rep-start-date', value: filterState.startDate }) +
+        '</div>' +
+        '<div class="filter-field"><span class="field-label">Sampai Tanggal</span>' +
+          window.ShuttleApp.renderDatePicker({ id: 'rep-end-date', value: filterState.endDate }) +
+        '</div>' +
+        '<div class="filter-field"><span class="field-label">Armada / Mobil</span>' +
+          window.ShuttleApp.renderSelect({ id: 'rep-mobil', value: filterState.idMobil, options: getMobilOptions() }) +
+        '</div>' +
+        '<div class="filter-field"><span class="field-label">Sesi Perjalanan</span>' +
+          window.ShuttleApp.renderSelect({ id: 'rep-sesi', value: filterState.sesi, options: sesiOpts }) +
+        '</div>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="btn-rep-load">Tampilkan</button>' +
+      '</div>';
+    }
+
+    if (activeReportType === 'monthly_recap') {
+      const monthOpts = [
+        { value: '01', label: 'Januari' }, { value: '02', label: 'Februari' },
+        { value: '03', label: 'Maret' }, { value: '04', label: 'April' },
+        { value: '05', label: 'Mei' }, { value: '06', label: 'Juni' },
+        { value: '07', label: 'Juli' }, { value: '08', label: 'Agustus' },
+        { value: '09', label: 'September' }, { value: '10', label: 'Oktober' },
+        { value: '11', label: 'November' }, { value: '12', label: 'Desember' }
+      ];
+      const baseYear = Number(window.ShuttleApp.todayIsoLocal().slice(0, 4)) || 2026;
+      const yearOpts = [baseYear - 1, baseYear, baseYear + 1].map(function (y) {
+        return { value: String(y), label: String(y) };
+      });
+      return '<div class="rep-filter-grid is-cols-3">' +
+        '<div class="filter-field"><span class="field-label">Bulan</span>' +
+          window.ShuttleApp.renderSelect({ id: 'rep-month-num', value: filterState.monthNum, options: monthOpts }) +
+        '</div>' +
+        '<div class="filter-field"><span class="field-label">Tahun</span>' +
+          window.ShuttleApp.renderSelect({ id: 'rep-year-num', value: filterState.yearNum, options: yearOpts }) +
+        '</div>' +
+        '<div class="filter-field"><span class="field-label">Kelas</span>' +
+          window.ShuttleApp.renderSelect({ id: 'rep-kelas', value: filterState.kelas, options: getKelasOptions() }) +
+        '</div>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="btn-rep-load">Tampilkan</button>' +
+      '</div>';
+    }
+
+    const statusOpts = [
+      { value: '', label: 'Semua Status' },
+      { value: 'NAIK', label: 'Naik' },
+      { value: 'TURUN', label: 'Turun / Tiba' },
+      { value: 'BATAL', label: 'Izin / Batal' },
+      { value: 'BELUM', label: 'Belum Tercatat' }
+    ];
+    return '<div class="rep-filter-grid">' +
+      '<div class="filter-field"><span class="field-label">Tanggal</span>' +
+        window.ShuttleApp.renderDatePicker({ id: 'rep-date', value: filterState.tanggal }) +
+      '</div>' +
+      '<div class="filter-field"><span class="field-label">Sesi</span>' +
+        window.ShuttleApp.renderSelect({ id: 'rep-sesi', value: filterState.sesi, options: sesiOpts }) +
+      '</div>' +
+      '<div class="filter-field"><span class="field-label">Kelas</span>' +
+        window.ShuttleApp.renderSelect({ id: 'rep-kelas', value: filterState.kelas, options: getKelasOptions() }) +
+      '</div>' +
+      '<div class="filter-field"><span class="field-label">Status Kehadiran</span>' +
+        window.ShuttleApp.renderSelect({ id: 'rep-status', value: filterState.statusSiswa, options: statusOpts }) +
+      '</div>' +
+      '<button type="button" class="btn btn-primary btn-sm" id="btn-rep-load">Tampilkan</button>' +
+    '</div>';
+  }
+
+  function readFiltersFromDom() {
+    ensureFilterDefaults();
+    if (activeReportType === 'trip_history') {
+      filterState.startDate = window.ShuttleApp.getSelectValue('rep-start-date') || filterState.startDate;
+      filterState.endDate = window.ShuttleApp.getSelectValue('rep-end-date') || filterState.endDate;
+      filterState.idMobil = window.ShuttleApp.getSelectValue('rep-mobil');
+      filterState.sesi = window.ShuttleApp.getSelectValue('rep-sesi');
+      return {
+        startDate: filterState.startDate,
+        endDate: filterState.endDate,
+        idMobil: filterState.idMobil,
+        sesi: filterState.sesi
+      };
+    }
+    if (activeReportType === 'monthly_recap') {
+      filterState.monthNum = window.ShuttleApp.getSelectValue('rep-month-num') || filterState.monthNum;
+      filterState.yearNum = window.ShuttleApp.getSelectValue('rep-year-num') || filterState.yearNum;
+      filterState.kelas = window.ShuttleApp.getSelectValue('rep-kelas');
+      return {
+        month: filterState.yearNum + '-' + filterState.monthNum,
+        kelas: filterState.kelas
+      };
+    }
+    filterState.tanggal = window.ShuttleApp.getSelectValue('rep-date') || filterState.tanggal;
+    filterState.sesi = window.ShuttleApp.getSelectValue('rep-sesi');
+    filterState.kelas = window.ShuttleApp.getSelectValue('rep-kelas');
+    filterState.statusSiswa = window.ShuttleApp.getSelectValue('rep-status');
+    return {
+      tanggal: filterState.tanggal,
+      sesi: filterState.sesi,
+      kelas: filterState.kelas,
+      statusSiswa: filterState.statusSiswa
+    };
+  }
+
+  function reload(forceRefresh, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    const out = document.getElementById('rep-output-box');
+    if (!out || !window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'reports') return Promise.resolve();
+
+    const esc = window.ShuttleApp.esc;
+    const filters = readFiltersFromDom();
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const cacheKey = 'reports:' + mockRole + '|' + activeReportType + '|' + JSON.stringify(filters);
+    const cached = !forceRefresh ? window.ShuttleApp.cache.get(cacheKey, 180000) : null;
+
+    if (cached) {
+      window.ShuttleApp.state.currentReport = cached;
+      paintReportOutput(cached);
+      return Promise.resolve(cached);
+    }
+
+    reportReqSeq += 1;
+    const seq = reportReqSeq;
+
+    if (forceRefresh) {
+      window.ShuttleApp.showPageLoader('Memuat Laporan…', 'Menyusun data laporan terbaru');
+    }
+
+    return window.ShuttleApp.api('apiGetReport', activeReportType, filters, mockRole).then(function (rep) {
+      window.ShuttleApp.cache.set(cacheKey, rep);
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (seq !== reportReqSeq || !window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'reports') return rep;
+      window.ShuttleApp.state.currentReport = rep;
+      paintReportOutput(rep);
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'success', title: 'Laporan Diperbarui', autoCloseMs: 1800 });
+      }
+      return rep;
+    }).catch(function (e) {
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (seq !== reportReqSeq || !window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'reports') return;
+      out.innerHTML = '<div class="banner banner-danger">' + esc(e.message) + '</div>';
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'danger', title: 'Gagal Memuat Laporan', desc: e.message, autoCloseMs: 2800 });
+      }
+    });
+  }
+
+  function render(root, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'reports') return Promise.resolve();
+
+    const esc = window.ShuttleApp.esc;
+    const u = window.ShuttleApp.state.user || {};
+    const isGuruOnly = u.role === 'GURU';
+    if (isGuruOnly && activeReportType === 'trip_history') activeReportType = 'daily_student_log';
+
+    const reportTypes = [];
+    if (!isGuruOnly) reportTypes.push({ id: 'trip_history', label: 'Riwayat Armada' });
+    reportTypes.push({ id: 'daily_student_log', label: 'Log Siswa' });
+    reportTypes.push({ id: 'monthly_recap', label: 'Rekap Bulanan' });
+
+    const tabsHtml = reportTypes.map(function (t) {
+      return '<button type="button" class="tab-btn" data-rep-type="' + t.id + '" aria-selected="' + (activeReportType === t.id) + '">' + esc(t.label) + '</button>';
+    }).join('');
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<div class="toolbar-row no-print">' +
+        '<div class="tabs-bar">' + tabsHtml + '</div>' +
+        '<button type="button" class="btn btn-secondary btn-compact" id="btn-rep-print"><svg class="icon-sm" aria-hidden="true"><use href="#i-print"></use></svg><span>Cetak A4</span></button>' +
+      '</div>' +
+
+      '<section class="card col-gap no-print">' +
+        buildContextualFilterHtml() +
+      '</section>' +
+
+      '<section class="card col-gap" id="rep-output-box"></section>' +
+    '</div>';
+
+    window.ShuttleApp.bindCustomInputs(root);
+
+    root.querySelectorAll('[data-rep-type]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeReportType = btn.getAttribute('data-rep-type');
+        const nextTok = window.ShuttleApp.getNavToken();
+        window.ShuttleApp.showPageLoader('Menyiapkan Laporan…', btn.textContent);
+        render(root, nextTok).then(function () {
+          if (window.ShuttleApp.isNavActive(nextTok)) window.ShuttleApp.hidePageLoader();
+        });
+      });
+    });
+
+    document.getElementById('btn-rep-load').addEventListener('click', function () {
+      reload(true, window.ShuttleApp.getNavToken());
+    });
+    document.getElementById('btn-rep-print').addEventListener('click', function () { window.print(); });
+
+    return reload(false, token);
+  }
+
+  window.ShuttleReports = {
+    render: render,
+    reload: reload
+  };
+})();
+</script>

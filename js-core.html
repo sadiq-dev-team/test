@@ -1,0 +1,1546 @@
+<script>
+(function () {
+  'use strict';
+
+  const THEME_KEY = 'shuttle_theme_v1';
+  const REFRESH_KEY = 'shuttle_refresh_rate_v1';
+  const CACHE_STORAGE_KEY = 'shuttle_data_cache_v2';
+  const SCHOOL_LOGO_URL = 'https://lh3.googleusercontent.com/d/1r4aimU3nHNV_-cetkId_eHI3CrAf_jjO';
+  let refreshTimerId = null;
+  let fbAutoCloseTimer = null;
+  let fbSafetyTimer = null;
+  let fbfAutoCloseTimer = null;
+  let navTransitionTimer = null;
+  let ptFadeOutTimer = null;
+  let ptSafetyTimer = null;
+
+  const AppState = {
+    navToken: 0,
+    portalMode: 'INTERNAL',
+    forcedPublicPortal: false,
+    scriptUrl: '',
+    mockRole: '',
+    currentTab: '',
+    user: null,
+    settings: {},
+    schoolName: 'SADIQ Maros',
+    schoolCoords: { lat: -5.0445, lng: 119.571671 },
+    armadaRute: [],
+    siswaLookup: [],
+    manifestConfigs: [],
+    activeTrip: null,
+    liveMonitor: null,
+    storageDiagnostics: null,
+    masterBundle: null,
+    exceptionsList: [],
+    hasLoadedExceptions: false,
+    currentReport: null,
+    reportCache: {},
+    parentData: null
+  };
+
+  /* ================= Dual-Layer Client Cache (RAM + localStorage) ================= */
+  let ramCache = {
+    appBuildVersion: '',
+    dataVersion: '',
+    sessionKey: '',
+    entries: {}
+  };
+
+  function loadPersistedCache() {
+    try {
+      const raw = localStorage.getItem(CACHE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && parsed.entries) {
+          ramCache = parsed;
+        }
+      }
+    } catch (ignore) {}
+  }
+
+  function persistCache() {
+    try {
+      localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(ramCache));
+    } catch (ignore) {}
+  }
+
+  function resetAllCaches(reason) {
+    ramCache.entries = {};
+    if (reason) ramCache.lastResetReason = reason;
+    AppState.masterBundle = null;
+    AppState.exceptionsList = [];
+    AppState.hasLoadedExceptions = false;
+    AppState.reportCache = {};
+    persistCache();
+  }
+
+  function syncCacheVersions(appBuildVer, dataVer, sessionKey) {
+    const bVer = String(appBuildVer || '');
+    const dVer = String(dataVer || '');
+    const sKey = String(sessionKey || '');
+
+    if ((bVer && ramCache.appBuildVersion && ramCache.appBuildVersion !== bVer) ||
+        (sKey && ramCache.sessionKey && ramCache.sessionKey !== sKey)) {
+      resetAllCaches('VERSION_OR_SESSION_CHANGE');
+    } else if (dVer && ramCache.dataVersion && ramCache.dataVersion !== dVer) {
+      resetAllCaches('SERVER_DATA_UPDATED');
+    }
+
+    if (bVer) ramCache.appBuildVersion = bVer;
+    if (dVer) ramCache.dataVersion = dVer;
+    if (sKey) ramCache.sessionKey = sKey;
+    persistCache();
+  }
+
+  function getCachedData(key, maxAgeMs) {
+    const entry = ramCache.entries[key];
+    if (!entry) return null;
+    const ttl = maxAgeMs !== undefined ? maxAgeMs : 180000;
+    if (Date.now() - Number(entry.ts || 0) > ttl) {
+      delete ramCache.entries[key];
+      persistCache();
+      return null;
+    }
+    return entry.data;
+  }
+
+  function setCachedData(key, data) {
+    ramCache.entries[key] = { ts: Date.now(), data: data };
+    persistCache();
+  }
+
+  function invalidateCache(prefix) {
+    if (!prefix || prefix === 'all') {
+      resetAllCaches('MANUAL_INVALIDATE');
+      return;
+    }
+    const p = String(prefix);
+    Object.keys(ramCache.entries).forEach(function (k) {
+      if (k.indexOf(p) === 0) delete ramCache.entries[k];
+    });
+    if (p === 'master' || p === 'all') AppState.masterBundle = null;
+    if (p === 'exceptions' || p === 'all') { AppState.hasLoadedExceptions = false; AppState.exceptionsList = []; }
+    if (p === 'reports' || p === 'all') AppState.reportCache = {};
+    persistCache();
+  }
+
+  loadPersistedCache();
+
+  const ShuttleCache = {
+    get: getCachedData,
+    set: setCachedData,
+    invalidate: invalidateCache,
+    resetAll: resetAllCaches,
+    syncVersions: syncCacheVersions
+  };
+
+  /* ================= Boot Splash & Blocking Page Spinner Overlay ================= */
+  function finishInitialBoot() {
+    const shell = document.getElementById('app-shell');
+    const splash = document.getElementById('app-boot-splash');
+    if (shell) shell.classList.remove('is-booting');
+    if (splash && !splash.hidden) {
+      splash.classList.add('is-done');
+      setTimeout(function () {
+        splash.hidden = true;
+      }, 300);
+    }
+  }
+
+  function showPageLoader(title, desc) {
+    if (ptFadeOutTimer) { clearTimeout(ptFadeOutTimer); ptFadeOutTimer = null; }
+    if (ptSafetyTimer) { clearTimeout(ptSafetyTimer); ptSafetyTimer = null; }
+    const pt = document.getElementById('page-transition-layer');
+    const ptTitle = document.getElementById('pt-title');
+    const ptDesc = document.getElementById('pt-desc');
+    const ptCancel = document.getElementById('pt-cancel-btn');
+    if (!pt) return;
+    if (ptTitle) ptTitle.textContent = title || 'Memuat Laman…';
+    if (ptDesc) ptDesc.textContent = desc || 'Menarik data & menyiapkan tampilan';
+    if (ptCancel) ptCancel.hidden = true;
+    pt.hidden = false;
+    requestAnimationFrame(function () {
+      pt.classList.add('is-visible');
+    });
+    ptSafetyTimer = setTimeout(function () {
+      if (ptCancel) ptCancel.hidden = false;
+    }, 10000);
+  }
+
+  function hidePageTransitionLayer() {
+    if (ptFadeOutTimer) { clearTimeout(ptFadeOutTimer); ptFadeOutTimer = null; }
+    if (ptSafetyTimer) { clearTimeout(ptSafetyTimer); ptSafetyTimer = null; }
+    const pt = document.getElementById('page-transition-layer');
+    const root = document.getElementById('view-root');
+    if (root) root.classList.remove('is-fading-out');
+    if (pt) {
+      pt.classList.remove('is-visible');
+      ptFadeOutTimer = setTimeout(function () {
+        pt.hidden = true;
+      }, 200);
+    }
+  }
+
+  function nextNavToken() {
+    AppState.navToken += 1;
+    return AppState.navToken;
+  }
+
+  function getNavToken() {
+    return AppState.navToken;
+  }
+
+  function isNavActive(token) {
+    return token === AppState.navToken;
+  }
+
+  function esc(val) {
+    return String(val === null || val === undefined ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatDateID(iso) {
+    if (!iso) return '-';
+    const parts = String(iso).slice(0, 10).split('-');
+    if (parts.length !== 3) return String(iso);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    const m = parseInt(parts[1], 10) - 1;
+    return parseInt(parts[2], 10) + ' ' + (months[m] || parts[1]) + ' ' + parts[0];
+  }
+
+  function todayIsoLocal() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  }
+
+  function toBool(v) {
+    if (v === true) return true;
+    const s = String(v || '').trim().toUpperCase();
+    return s === 'TRUE' || s === '1' || s === 'YES';
+  }
+
+  function api(fnName) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (window.MOCK_GAS_BACKEND && typeof window.MOCK_GAS_BACKEND[fnName] === 'function') {
+        setTimeout(function () {
+          try {
+            const res = window.MOCK_GAS_BACKEND[fnName].apply(null, args);
+            if (res && res.ok) resolve(res.data);
+            else reject(new Error((res && res.message) || 'Terjadi kesalahan pada simulasi lokal.'));
+          } catch (err) {
+            reject(err);
+          }
+        }, 80);
+        return;
+      }
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Runtime Google Apps Script tidak tersedia. Buka lewat Web App GAS atau pratinjau lokal.'));
+        return;
+      }
+      const runner = google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.ok) resolve(res.data);
+          else reject(new Error((res && res.message) || 'Permintaan gagal diproses.'));
+        })
+        .withFailureHandler(function (err) {
+          reject(new Error((err && err.message) || 'Koneksi ke server terputus.'));
+        });
+      if (typeof runner[fnName] !== 'function') {
+        reject(new Error('Endpoint server tidak ditemukan: ' + fnName));
+        return;
+      }
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  /* ================= Custom Modal Toast (Non-Prompt Feedback) ================= */
+  function buildFeedbackVisual(state, small) {
+    if (state === 'loading') {
+      return '<div class="' + (small ? 'fb-spinner-sm' : 'fb-spinner') + '" aria-hidden="true"></div>';
+    }
+    let iconId = '#i-check';
+    let cls = 'is-success';
+    if (state === 'danger') { iconId = '#i-alert'; cls = 'is-danger'; }
+    else if (state === 'warning') { iconId = '#i-alert'; cls = 'is-warning'; }
+    else if (state === 'info') { iconId = '#i-sync'; cls = 'is-info'; }
+    return '<div class="fb-badge-circle ' + cls + (small ? ' is-sm' : '') + '">' +
+      '<svg class="' + (small ? 'icon-sm' : 'icon-lg') + '" aria-hidden="true"><use href="' + iconId + '"></use></svg></div>';
+  }
+
+  function hideQuickFeedback() {
+    if (fbfAutoCloseTimer) { clearTimeout(fbfAutoCloseTimer); fbfAutoCloseTimer = null; }
+    const box = document.getElementById('action-feedback-float');
+    if (box) box.hidden = true;
+  }
+
+  function showModalToast(opts) {
+    const o = opts || {};
+    const box = document.getElementById('action-feedback-float');
+    const iconEl = document.getElementById('fbf-icon');
+    const titleEl = document.getElementById('fbf-title');
+    const descEl = document.getElementById('fbf-desc');
+    if (!box || !iconEl || !titleEl || !descEl) return;
+
+    if (fbfAutoCloseTimer) { clearTimeout(fbfAutoCloseTimer); fbfAutoCloseTimer = null; }
+    const state = o.state || 'info';
+    iconEl.innerHTML = buildFeedbackVisual(state, true);
+    titleEl.textContent = o.title || '';
+    descEl.textContent = o.desc || '';
+    descEl.hidden = !o.desc;
+    box.hidden = false;
+
+    const ms = o.autoCloseMs !== undefined ? Number(o.autoCloseMs) : (o.durationMs !== undefined ? Number(o.durationMs) : 2000);
+    if (ms > 0) {
+      fbfAutoCloseTimer = setTimeout(hideQuickFeedback, ms);
+    }
+  }
+
+  function hideModalFeedback() {
+    if (fbAutoCloseTimer) { clearTimeout(fbAutoCloseTimer); fbAutoCloseTimer = null; }
+    if (fbSafetyTimer) { clearTimeout(fbSafetyTimer); fbSafetyTimer = null; }
+    const dlg = document.getElementById('action-feedback-modal');
+    if (dlg) {
+      try {
+        if (dlg.open && typeof dlg.close === 'function') dlg.close();
+      } catch (ignore) {}
+      dlg.removeAttribute('open');
+    }
+  }
+
+  function showModalFeedback(opts) {
+    const o = opts || {};
+    if (o.forceDialog !== true) {
+      showModalToast({
+        state: o.state || 'info',
+        title: o.title || '',
+        desc: o.desc || '',
+        autoCloseMs: o.autoCloseMs !== undefined ? o.autoCloseMs : (o.state === 'loading' ? 0 : 2100)
+      });
+      return;
+    }
+    const dlg = document.getElementById('action-feedback-modal');
+    const iconWrap = document.getElementById('fb-icon-wrap');
+    const titleEl = document.getElementById('fb-title');
+    const descEl = document.getElementById('fb-desc');
+    const closeBtn = document.getElementById('fb-close-btn');
+    if (!dlg || !iconWrap || !titleEl || !descEl || !closeBtn) return;
+
+    if (fbAutoCloseTimer) { clearTimeout(fbAutoCloseTimer); fbAutoCloseTimer = null; }
+    if (fbSafetyTimer) { clearTimeout(fbSafetyTimer); fbSafetyTimer = null; }
+
+    const state = o.state || 'loading';
+    iconWrap.innerHTML = buildFeedbackVisual(state, false);
+    titleEl.textContent = o.title || 'Memproses…';
+    descEl.textContent = o.desc || '';
+    descEl.hidden = !o.desc;
+    closeBtn.hidden = !(o.showClose !== undefined ? o.showClose : true);
+
+    if (!dlg.open) {
+      try {
+        if (typeof dlg.showModal === 'function') dlg.showModal();
+        else dlg.setAttribute('open', 'open');
+      } catch (e) {
+        dlg.setAttribute('open', 'open');
+      }
+    }
+    if (o.autoCloseMs && Number(o.autoCloseMs) > 0) {
+      fbAutoCloseTimer = setTimeout(hideModalFeedback, Number(o.autoCloseMs));
+    }
+  }
+
+  function runWithFeedback(opts) {
+    const o = opts || {};
+    const useBlocking = o.nonBlocking !== true;
+    if (useBlocking) {
+      showPageLoader(o.loadingTitle || 'Memproses…', o.loadingDesc || 'Mohon tunggu sebentar');
+    } else {
+      showModalToast({
+        state: 'loading',
+        title: o.loadingTitle || 'Memproses…',
+        desc: o.loadingDesc || '',
+        autoCloseMs: 0
+      });
+    }
+
+    return Promise.resolve()
+      .then(function () { return o.task(); })
+      .then(function (res) {
+        if (useBlocking) hidePageTransitionLayer();
+        if (o.silentSuccess) {
+          hideQuickFeedback();
+        } else {
+          showModalToast({
+            state: 'success',
+            title: o.successTitle || 'Berhasil',
+            desc: typeof o.successDesc === 'function' ? o.successDesc(res) : (o.successDesc || ''),
+            autoCloseMs: o.autoCloseMs || 2000
+          });
+        }
+        return res;
+      })
+      .catch(function (err) {
+        if (useBlocking) hidePageTransitionLayer();
+        showModalToast({
+          state: 'danger',
+          title: o.errorTitle || 'Gagal Memproses',
+          desc: (err && err.message) || 'Terjadi kesalahan.',
+          autoCloseMs: 3200
+        });
+        throw err;
+      });
+  }
+
+  function toast(message, variant) {
+    showModalToast({
+      state: variant || 'info',
+      title: message,
+      autoCloseMs: 2200
+    });
+  }
+
+  /* ================= Interactive Prompt Dialog (<dialog>) ================= */
+  function getDialogEls() {
+    return {
+      dlg: document.getElementById('app-dialog'),
+      err: document.getElementById('dlg-inline-error'),
+      title: document.getElementById('dlg-title'),
+      body: document.getElementById('dlg-body'),
+      actions: document.getElementById('dlg-actions'),
+      closeBtn: document.getElementById('dlg-close')
+    };
+  }
+
+  function setDialogError(msg) {
+    const errEl = document.getElementById('dlg-inline-error');
+    if (!errEl) return;
+    if (!msg) {
+      errEl.hidden = true;
+      errEl.textContent = '';
+    } else {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    }
+  }
+
+  function closeDialog() {
+    setDialogError('');
+    const d = getDialogEls().dlg;
+    if (d && d.open) d.close();
+  }
+
+  function showDialog(opts) {
+    const els = getDialogEls();
+    if (!els.dlg) return;
+    setDialogError('');
+    els.title.textContent = opts.title || 'Informasi';
+    els.body.innerHTML = opts.html || '';
+    els.actions.innerHTML = '';
+
+    (opts.actions || []).forEach(function (act) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn ' + (act.className || 'btn-secondary');
+      btn.textContent = act.label || 'Tutup';
+      if (act.autofocus) btn.setAttribute('autofocus', 'autofocus');
+      btn.addEventListener('click', function () {
+        if (act.onClick) act.onClick(els.dlg, btn);
+        else closeDialog();
+      });
+      els.actions.appendChild(btn);
+    });
+
+    bindCustomInputs(els.body);
+    if (typeof els.dlg.showModal === 'function') {
+      if (!els.dlg.open) els.dlg.showModal();
+    } else {
+      els.dlg.setAttribute('open', 'open');
+    }
+    if (opts.onMount) opts.onMount(els.body, els.dlg);
+  }
+
+  function confirmDialog(title, message, okLabel, variant) {
+    return new Promise(function (resolve) {
+      let settled = false;
+      const done = function (val) {
+        if (settled) return;
+        settled = true;
+        closeDialog();
+        resolve(val);
+      };
+      const els = getDialogEls();
+      const onCancel = function () {
+        els.dlg.removeEventListener('close', onCancel);
+        if (!settled) { settled = true; resolve(false); }
+      };
+      els.dlg.addEventListener('close', onCancel);
+
+      showDialog({
+        title: title,
+        html: '<p style="margin:0;">' + esc(message) + '</p>',
+        actions: [
+          { label: 'Batal', className: 'btn-secondary', autofocus: true, onClick: function () { done(false); } },
+          { label: okLabel || 'Ya, Lanjutkan', className: variant === 'danger' ? 'btn-danger' : 'btn-primary', onClick: function () { done(true); } }
+        ]
+      });
+    });
+  }
+
+  /* ================= Custom SalkarsaUI Select & DatePicker ================= */
+  function renderSelect(cfg) {
+    const options = cfg.options || [];
+    const current = options.find(function (o) { return String(o.value) === String(cfg.value); });
+    const displayLabel = current ? current.label : (cfg.placeholder || 'Pilih…');
+    const itemsHtml = options.map(function (o) {
+      const selected = String(o.value) === String(cfg.value);
+      return '<button type="button" class="s-select-option" role="option" aria-selected="' + selected + '" data-value="' + esc(o.value) + '">' +
+        '<span>' + esc(o.label) + '</span>' +
+        (selected ? '<svg class="icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>' : '') +
+        '</button>';
+    }).join('');
+
+    return '<div class="s-select" data-s-select="' + esc(cfg.id) + '" data-value="' + esc(cfg.value || '') + '">' +
+      '<button type="button" class="s-select-btn" id="' + esc(cfg.id) + '" aria-haspopup="listbox" aria-expanded="false">' +
+        '<span class="s-select-text">' + esc(displayLabel) + '</span>' +
+        '<svg class="icon-sm" aria-hidden="true"><use href="#i-chevron-down"></use></svg>' +
+      '</button>' +
+      '<div class="s-select-menu" role="listbox">' + itemsHtml + '</div>' +
+      '</div>';
+  }
+
+  function renderDatePicker(cfg) {
+    const val = cfg.value || todayIsoLocal();
+    return '<div class="s-date" data-s-date="' + esc(cfg.id) + '" data-value="' + esc(val) + '">' +
+      '<button type="button" class="s-select-btn" id="' + esc(cfg.id) + '" aria-expanded="false">' +
+        '<span class="s-date-text">' + esc(formatDateID(val)) + '</span>' +
+        '<svg class="icon-sm" aria-hidden="true"><use href="#i-calendar"></use></svg>' +
+      '</button>' +
+      '<div class="s-date-popover" role="dialog" aria-label="Pilih tanggal"></div>' +
+      '</div>';
+  }
+
+  function buildCalendarHtml(isoStr, viewYear, viewMonth) {
+    const monthNames = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+    const daysHead = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+    const firstDay = new Date(viewYear, viewMonth, 1).getDay();
+    const totalDays = new Date(viewYear, viewMonth + 1, 0).getDate();
+
+    let cells = daysHead.map(function (d) {
+      return '<span class="text-caption muted">' + d + '</span>';
+    }).join('');
+    for (let i = 0; i < firstDay; i++) cells += '<span></span>';
+    for (let day = 1; day <= totalDays; day++) {
+      const mStr = String(viewMonth + 1).padStart(2, '0');
+      const dStr = String(day).padStart(2, '0');
+      const full = viewYear + '-' + mStr + '-' + dStr;
+      const sel = full === isoStr;
+      cells += '<button type="button" class="s-cal-day" data-cal-day="' + full + '" aria-selected="' + sel + '">' + day + '</button>';
+    }
+
+    return '<div class="s-cal-head">' +
+      '<button type="button" class="btn btn-ghost btn-compact" data-cal-nav="-1" aria-label="Bulan sebelumnya">&lsaquo;</button>' +
+      '<strong class="text-label-sm">' + monthNames[viewMonth] + ' ' + viewYear + '</strong>' +
+      '<button type="button" class="btn btn-ghost btn-compact" data-cal-nav="1" aria-label="Bulan berikutnya">&rsaquo;</button>' +
+      '</div><div class="s-cal-grid">' + cells + '</div>';
+  }
+
+  function positionFloatingPopover(btnEl, popEl, preferredHeight, isDatePop) {
+    if (!btnEl || !popEl) return;
+    const rect = btnEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const inDialog = Boolean(btnEl.closest('dialog'));
+    const bottomOffset = (!inDialog && vw < 768) ? 64 : 12;
+    const topOffset = inDialog ? 12 : 58;
+    const spaceBelow = Math.max(0, vh - bottomOffset - rect.bottom - 4);
+    const spaceAbove = Math.max(0, rect.top - topOffset - 4);
+    const shouldDropup = spaceBelow < preferredHeight && spaceAbove > spaceBelow;
+
+    popEl.classList.toggle('is-dropup', shouldDropup);
+    popEl.style.position = 'fixed';
+    popEl.style.right = 'auto';
+
+    if (isDatePop) {
+      const popWidth = Math.min(280, vw - 24);
+      popEl.style.width = popWidth + 'px';
+      let left = rect.left;
+      if (left + popWidth > vw - 12) {
+        left = Math.max(12, rect.right - popWidth);
+      }
+      popEl.style.left = Math.max(12, left) + 'px';
+      popEl.style.maxHeight = Math.max(160, (shouldDropup ? spaceAbove : spaceBelow)) + 'px';
+      popEl.style.overflowY = 'auto';
+    } else {
+      const menuWidth = Math.min(rect.width, vw - 24);
+      popEl.style.width = menuWidth + 'px';
+      popEl.style.left = Math.max(12, Math.min(rect.left, vw - menuWidth - 12)) + 'px';
+      const avail = shouldDropup ? spaceAbove : spaceBelow;
+      popEl.style.maxHeight = Math.max(112, Math.min(240, avail)) + 'px';
+    }
+
+    if (shouldDropup) {
+      popEl.style.top = 'auto';
+      popEl.style.bottom = (vh - rect.top + 4) + 'px';
+    } else {
+      popEl.style.bottom = 'auto';
+      popEl.style.top = (rect.bottom + 4) + 'px';
+    }
+  }
+
+  function bindCustomInputs(rootEl, onChangeMap) {
+    const scope = rootEl || document;
+    const changeHandlers = onChangeMap || {};
+
+    scope.querySelectorAll('[data-s-select]').forEach(function (wrap) {
+      const id = wrap.getAttribute('data-s-select');
+      const btn = wrap.querySelector('.s-select-btn');
+      const menu = wrap.querySelector('.s-select-menu');
+      const txt = wrap.querySelector('.s-select-text');
+      if (!btn || !menu || wrap.dataset.bound === '1') return;
+      wrap.dataset.bound = '1';
+
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        const isOpen = menu.classList.contains('open');
+        closeAllPopovers();
+        if (!isOpen) {
+          menu.classList.add('open');
+          btn.setAttribute('aria-expanded', 'true');
+          const estHeight = Math.min(240, menu.scrollHeight || (menu.children.length * 42 + 16));
+          positionFloatingPopover(btn, menu, estHeight, false);
+        }
+      });
+
+      menu.querySelectorAll('.s-select-option').forEach(function (opt) {
+        opt.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          const val = opt.getAttribute('data-value');
+          wrap.setAttribute('data-value', val);
+          txt.textContent = opt.querySelector('span').textContent;
+          menu.querySelectorAll('.s-select-option').forEach(function (o) {
+            o.setAttribute('aria-selected', o === opt ? 'true' : 'false');
+          });
+          menu.classList.remove('open', 'is-dropup');
+          btn.setAttribute('aria-expanded', 'false');
+          wrap.dispatchEvent(new CustomEvent('s-change', { detail: { value: val }, bubbles: true }));
+          if (typeof changeHandlers[id] === 'function') changeHandlers[id](val);
+        });
+      });
+    });
+
+    scope.querySelectorAll('[data-s-date]').forEach(function (wrap) {
+      const id = wrap.getAttribute('data-s-date');
+      const btn = wrap.querySelector('.s-select-btn');
+      const pop = wrap.querySelector('.s-date-popover');
+      const txt = wrap.querySelector('.s-date-text');
+      if (!btn || !pop || wrap.dataset.bound === '1') return;
+      wrap.dataset.bound = '1';
+
+      const cur = wrap.getAttribute('data-value') || todayIsoLocal();
+      const parts = cur.split('-').map(Number);
+      let vy = parts[0] || new Date().getFullYear();
+      let vm = (parts[1] ? parts[1] - 1 : new Date().getMonth());
+
+      const paintCal = function () {
+        const activeVal = wrap.getAttribute('data-value') || todayIsoLocal();
+        pop.innerHTML = buildCalendarHtml(activeVal, vy, vm);
+        pop.querySelectorAll('[data-cal-nav]').forEach(function (nav) {
+          nav.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            vm += Number(nav.getAttribute('data-cal-nav'));
+            if (vm < 0) { vm = 11; vy--; }
+            if (vm > 11) { vm = 0; vy++; }
+            paintCal();
+          });
+        });
+        pop.querySelectorAll('[data-cal-day]').forEach(function (dBtn) {
+          dBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            const picked = dBtn.getAttribute('data-cal-day');
+            wrap.setAttribute('data-value', picked);
+            txt.textContent = formatDateID(picked);
+            pop.classList.remove('open', 'is-dropup', 'is-align-right');
+            btn.setAttribute('aria-expanded', 'false');
+            wrap.dispatchEvent(new CustomEvent('s-change', { detail: { value: picked }, bubbles: true }));
+            if (typeof changeHandlers[id] === 'function') changeHandlers[id](picked);
+          });
+        });
+      };
+
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        const isOpen = pop.classList.contains('open');
+        closeAllPopovers();
+        if (!isOpen) {
+          paintCal();
+          pop.classList.add('open');
+          btn.setAttribute('aria-expanded', 'true');
+          positionFloatingPopover(btn, pop, pop.offsetHeight || 280, true);
+        }
+      });
+    });
+  }
+
+  function closeAllPopovers() {
+    document.querySelectorAll('.s-select-menu.open, .s-date-popover.open').forEach(function (el) {
+      el.classList.remove('open', 'is-dropup', 'is-align-right');
+      el.style.top = '';
+      el.style.bottom = '';
+      el.style.left = '';
+      el.style.right = '';
+      el.style.width = '';
+      el.style.maxHeight = '';
+      el.style.overflowY = '';
+      el.style.position = '';
+      const btn = el.parentElement && el.parentElement.querySelector('.s-select-btn');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    });
+    const settingsMenu = document.getElementById('settings-menu');
+    if (settingsMenu) settingsMenu.classList.remove('active');
+  }
+  document.addEventListener('click', closeAllPopovers);
+  document.addEventListener('scroll', function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest('.s-select-menu, .s-date-popover')) return;
+    closeAllPopovers();
+  }, true);
+  window.addEventListener('resize', closeAllPopovers);
+
+  function getSelectValue(id) {
+    const wrap = document.querySelector('[data-s-select="' + id + '"], [data-s-date="' + id + '"]');
+    return wrap ? (wrap.getAttribute('data-value') || '') : '';
+  }
+
+  /* ================= Theme, Context-Aware Refresh & Role Simulator ================= */
+  function applyTheme(theme) {
+    const next = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem(THEME_KEY, next);
+    document.querySelectorAll('.theme-icon-svg use').forEach(function (iconUse) {
+      iconUse.setAttribute('href', next === 'dark' ? '#i-sun' : '#i-moon');
+    });
+  }
+
+  function triggerGlobalRefresh() {
+    if (AppState.portalMode === 'ORTU') {
+      invalidateCache('parent');
+      if (window.ShuttleParent && typeof window.ShuttleParent.refreshNow === 'function') {
+        window.ShuttleParent.refreshNow();
+      }
+      return;
+    }
+    if (AppState.portalMode !== 'INTERNAL') return;
+
+    const tab = AppState.currentTab || 'monitor';
+    const token = nextNavToken();
+    const root = document.getElementById('view-root');
+    const mockRole = AppState.mockRole || '';
+
+    if (tab === 'exceptions' && root && window.ShuttleMonitor) {
+      invalidateCache('exceptions');
+      window.ShuttleMonitor.renderExceptionsPage(root, token, true);
+      return;
+    }
+    if (tab === 'reports' && window.ShuttleReports) {
+      invalidateCache('reports');
+      window.ShuttleReports.reload(true, token);
+      return;
+    }
+    if (tab === 'admin' && root && window.ShuttleAdmin) {
+      invalidateCache('master');
+      window.ShuttleAdmin.render(root, token, true);
+      return;
+    }
+    if (tab === 'driver' && root && window.ShuttleDriver) {
+      invalidateCache('driver');
+      runWithFeedback({
+        loadingTitle: 'Menyegarkan Trip',
+        loadingDesc: 'Mengambil status manifest & armada…',
+        task: function () {
+          return Promise.all([
+            api('apiGetActiveTrip', '', mockRole),
+            api('apiGetLiveMonitor', mockRole)
+          ]);
+        },
+        successTitle: 'Trip Diperbarui',
+        autoCloseMs: 1800
+      }).then(function (pair) {
+        if (!isNavActive(token) || AppState.currentTab !== 'driver') return;
+        AppState.activeTrip = pair[0] || null;
+        AppState.liveMonitor = pair[1] || AppState.liveMonitor;
+        return window.ShuttleDriver.render(root, token);
+      }).catch(function () {});
+      return;
+    }
+
+    invalidateCache('monitor');
+    runWithFeedback({
+      loadingTitle: 'Menyegarkan Monitor',
+      loadingDesc: 'Mengambil status armada terbaru…',
+      task: function () { return api('apiGetLiveMonitor', mockRole); },
+      successTitle: 'Data Diperbarui',
+      autoCloseMs: 1800
+    }).then(function (mon) {
+      if (!isNavActive(token) || AppState.currentTab !== 'monitor') return;
+      AppState.liveMonitor = mon;
+      setCachedData('monitor:' + mockRole, mon);
+      if (root) return window.ShuttleMonitor.renderCommandCenter(root, token);
+    }).catch(function () {});
+  }
+
+  function startAutoRefresh(sec) {
+    if (refreshTimerId) { clearInterval(refreshTimerId); refreshTimerId = null; }
+    localStorage.setItem(REFRESH_KEY, String(sec));
+    document.querySelectorAll('[data-refresh-sec]').forEach(function (opt) {
+      opt.setAttribute('aria-selected', String(Number(opt.getAttribute('data-refresh-sec')) === Number(sec)));
+    });
+    if (Number(sec) > 0) {
+      refreshTimerId = setInterval(function () {
+        const dlg = document.getElementById('app-dialog');
+        if (dlg && dlg.open) return;
+        if (AppState.portalMode !== 'INTERNAL' || AppState.currentTab !== 'monitor') return;
+        const token = getNavToken();
+        api('apiGetLiveMonitor', AppState.mockRole || '').then(function (mon) {
+          if (!isNavActive(token) || AppState.portalMode !== 'INTERNAL' || AppState.currentTab !== 'monitor') return;
+          AppState.liveMonitor = mon;
+          setCachedData('monitor:' + (AppState.mockRole || ''), mon);
+          const root = document.getElementById('view-root');
+          if (root && window.ShuttleMonitor) window.ShuttleMonitor.renderCommandCenter(root, token);
+        }).catch(function () {});
+      }, Number(sec) * 1000);
+    }
+  }
+
+  function openRoleSimulatorDialog() {
+    const currentRole = AppState.portalMode === 'ORTU' ? 'ORTU' : ((AppState.user && AppState.user.role) || 'ADMIN');
+    const roles = [
+      { value: 'ADMIN', label: 'ADMIN (Akses Penuh & Uji Fitur)' },
+      { value: 'MANAGER', label: 'MANAGER (Armada & Monitor)' },
+      { value: 'DRIVER', label: 'DRIVER (Kokpit Lapangan)' },
+      { value: 'GURU', label: 'GURU PIKET (Monitor & Rekap)' },
+      { value: 'ORTU', label: 'ORANG TUA (Portal Publik)' }
+    ];
+    showDialog({
+      title: 'Simulasi Peran (Admin)',
+      html: '<div class="col-gap">' +
+        '<p class="text-body-xs muted" style="margin:0;">Uji tampilan dan alur kerja peran lain tanpa keluar dari akun Admin.</p>' +
+        '<div class="field"><label class="field-label" for="sim-role-select">Pilih Peran Aktif</label>' +
+        renderSelect({ id: 'sim-role-select', value: currentRole, options: roles }) +
+        '</div></div>',
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Terapkan Peran',
+          className: 'btn-primary',
+          onClick: function () {
+            const chosen = getSelectValue('sim-role-select');
+            closeDialog();
+            AppState.mockRole = chosen === 'ADMIN' ? '' : chosen;
+            resetAllCaches('ROLE_SWITCH_' + chosen);
+            if (chosen === 'ORTU') {
+              AppState.portalMode = 'ORTU';
+              renderCurrentView('parent', true);
+            } else {
+              AppState.portalMode = 'INTERNAL';
+              AppState.currentTab = '';
+              runWithFeedback({
+                loadingTitle: 'Mengubah Peran',
+                loadingDesc: 'Memuat antarmuka ' + chosen + '…',
+                task: function () { return bootstrapApp(chosen === 'ADMIN' ? '' : chosen); },
+                successTitle: 'Peran Aktif: ' + chosen,
+                autoCloseMs: 1800
+              }).catch(function () {});
+            }
+          }
+        }
+      ]
+    });
+  }
+
+  /* ================= Navigation & Routing ================= */
+  function getMenuForRole(role) {
+    if (AppState.portalMode === 'ORTU') return [];
+    const items = [];
+    if (role === 'DRIVER') {
+      items.push({ id: 'driver', label: 'Trip', icon: 'i-bus' });
+      items.push({ id: 'exceptions', label: 'Izin', icon: 'i-alert' });
+      items.push({ id: 'monitor', label: 'Peta', icon: 'i-map' });
+    } else if (role === 'GURU') {
+      items.push({ id: 'monitor', label: 'Monitor', icon: 'i-map' });
+      items.push({ id: 'exceptions', label: 'Izin', icon: 'i-alert' });
+      items.push({ id: 'reports', label: 'Rekap', icon: 'i-report' });
+    } else if (role === 'MANAGER') {
+      items.push({ id: 'monitor', label: 'Monitor', icon: 'i-map' });
+      items.push({ id: 'exceptions', label: 'Izin', icon: 'i-alert' });
+      items.push({ id: 'reports', label: 'Laporan', icon: 'i-report' });
+      items.push({ id: 'admin', label: 'Armada', icon: 'i-settings' });
+    } else {
+      items.push({ id: 'monitor', label: 'Monitor', icon: 'i-map' });
+      items.push({ id: 'driver', label: 'Driver', icon: 'i-bus' });
+      items.push({ id: 'exceptions', label: 'Izin', icon: 'i-alert' });
+      items.push({ id: 'reports', label: 'Laporan', icon: 'i-report' });
+      items.push({ id: 'admin', label: 'Master', icon: 'i-settings' });
+    }
+    return items;
+  }
+
+  function renderNavigation() {
+    const navWrap = document.getElementById('header-nav-wrap');
+    const nav = document.getElementById('app-nav');
+    if (!nav || !navWrap) return;
+    if (AppState.portalMode !== 'INTERNAL' || !AppState.user) {
+      navWrap.hidden = true;
+      nav.innerHTML = '';
+      return;
+    }
+    const items = getMenuForRole(AppState.user.role);
+    if (!AppState.currentTab || !items.some(function (it) { return it.id === AppState.currentTab; })) {
+      AppState.currentTab = items[0] ? items[0].id : 'monitor';
+    }
+    navWrap.hidden = false;
+    nav.innerHTML = items.map(function (it) {
+      const active = it.id === AppState.currentTab;
+      return '<button type="button" class="nav-tab" data-nav="' + esc(it.id) + '" aria-current="' + (active ? 'page' : 'false') + '">' +
+        '<svg class="icon-sm" aria-hidden="true"><use href="#' + esc(it.icon) + '"></use></svg>' +
+        '<span>' + esc(it.label) + '</span>' +
+        '</button>';
+    }).join('');
+
+    nav.querySelectorAll('[data-nav]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nextTab = btn.getAttribute('data-nav');
+        if (nextTab === AppState.currentTab) return;
+        renderCurrentView(nextTab, true);
+      });
+    });
+  }
+
+  function updateHeaderChrome() {
+    const roleBtn = document.getElementById('btn-role-sim');
+    const roleLbl = document.getElementById('hdr-role-label');
+    const syncPill = document.getElementById('hdr-sync-pill');
+    const userRole = document.getElementById('hdr-user-role');
+
+    const isInternal = AppState.portalMode === 'INTERNAL' && Boolean(AppState.user);
+    const canShowMockBtn = Boolean(
+      !AppState.forcedPublicPortal &&
+      AppState.user &&
+      AppState.user.isActualAdmin === true
+    );
+
+    if (roleBtn && roleLbl) {
+      if (canShowMockBtn) {
+        roleBtn.hidden = false;
+        if (AppState.portalMode === 'ORTU' && AppState.mockRole === 'ORTU') {
+          roleLbl.textContent = 'Sim: ORTU';
+        } else {
+          roleLbl.textContent = AppState.user.isSimulated ? ('Sim: ' + AppState.user.role) : 'Mock User';
+        }
+      } else {
+        roleBtn.hidden = true;
+      }
+    }
+
+    if (syncPill) syncPill.hidden = !isInternal;
+
+    if (userRole) {
+      if (isInternal) {
+        userRole.hidden = false;
+        userRole.textContent = AppState.user.role || '';
+      } else if (AppState.portalMode === 'ORTU') {
+        userRole.hidden = false;
+        userRole.textContent = 'ORTU';
+      } else {
+        userRole.hidden = true;
+      }
+    }
+  }
+
+  function renderCurrentView(tabId, withTransition) {
+    if (navTransitionTimer) {
+      clearTimeout(navTransitionTimer);
+      navTransitionTimer = null;
+    }
+    const token = nextNavToken();
+    closeAllPopovers();
+    hideModalFeedback();
+
+    if (tabId) AppState.currentTab = tabId;
+    updateHeaderChrome();
+    renderNavigation();
+    if (window.ShuttleMap) window.ShuttleMap.destroyAll();
+
+    const root = document.getElementById('view-root');
+    if (!root) return Promise.resolve();
+
+    const mountTarget = function () {
+      if (!isNavActive(token)) return Promise.resolve();
+      if (AppState.portalMode === 'SETUP_REQUIRED') {
+        renderSetupRequiredScreen(root);
+        return Promise.resolve();
+      }
+      if (AppState.portalMode === 'ACCESS_DENIED') {
+        renderAccessDeniedScreen(root);
+        return Promise.resolve();
+      }
+      if (AppState.portalMode === 'ORTU') {
+        return Promise.resolve(window.ShuttleParent.render(root, token));
+      }
+      const tab = AppState.currentTab;
+      if (tab === 'driver') return Promise.resolve(window.ShuttleDriver.render(root, token));
+      if (tab === 'exceptions') return Promise.resolve(window.ShuttleMonitor.renderExceptionsPage(root, token, false));
+      if (tab === 'reports') return Promise.resolve(window.ShuttleReports.render(root, token));
+      if (tab === 'admin') return Promise.resolve(window.ShuttleAdmin.render(root, token, false));
+      return Promise.resolve(window.ShuttleMonitor.renderCommandCenter(root, token));
+    };
+
+    if (!withTransition) {
+      return mountTarget().then(function () {
+        if (isNavActive(token)) hidePageTransitionLayer();
+      }).catch(function () {
+        if (isNavActive(token)) hidePageTransitionLayer();
+      });
+    }
+
+    const labelMap = {
+      monitor: 'Live Monitor',
+      driver: 'Kokpit Driver',
+      exceptions: 'Izin / Batal',
+      reports: 'Laporan',
+      admin: 'Master & ID',
+      parent: 'Portal Orang Tua'
+    };
+    root.classList.add('is-fading-out');
+    showPageLoader('Membuka ' + (labelMap[AppState.currentTab] || 'Laman') + '…', 'Menarik data & menyiapkan tampilan');
+
+    return new Promise(function (resolve) {
+      navTransitionTimer = setTimeout(function () {
+        if (!isNavActive(token)) {
+          resolve();
+          return;
+        }
+        mountTarget()
+          .then(function () {
+            if (isNavActive(token)) hidePageTransitionLayer();
+            resolve();
+          })
+          .catch(function () {
+            if (isNavActive(token)) hidePageTransitionLayer();
+            resolve();
+          });
+      }, 170);
+    });
+  }
+
+  function renderSetupRequiredScreen(root) {
+    const diag = AppState.storageDiagnostics || {};
+    root.innerHTML = '<section class="card center-box col-gap">' +
+      '<div class="banner banner-warning"><strong>Konfigurasi Database Diperlukan</strong><span class="text-caption">' + esc(AppState.configError || 'SPREADSHEET_ID belum terhubung.') + '</span></div>' +
+      '<h1 class="text-title-lg" style="margin:0;">Hubungkan Google Sheets & Folder Drive</h1>' +
+      '<p class="text-body-xs muted" style="margin:0;">Login: <strong>' + esc(AppState.deniedEmail || '') + '</strong>. Masukkan ID file Sheets dan folder Drive QR/Foto di bawah ini.</p>' +
+      '<div class="field"><label class="field-label" for="setup-ss-id">ID Google Sheets (SPREADSHEET_ID)</label>' +
+      '<input class="input mono" id="setup-ss-id" value="' + esc(diag.spreadsheetConfigured ? diag.spreadsheetId : '') + '" placeholder="Contoh: 1Kovbshnuf2NZHB6uRusLAvnwxoLf7xLBhf9aDlxr_AI"></div>' +
+      '<div class="form-grid-2">' +
+        '<div class="field"><label class="field-label" for="setup-qr-id">ID Folder Drive QR (Opsional)</label>' +
+        '<input class="input mono" id="setup-qr-id" value="' + esc(diag.driveFolderQrConfigured ? diag.driveFolderQrId : '') + '" placeholder="ID Folder Drive QR"></div>' +
+        '<div class="field"><label class="field-label" for="setup-foto-id">ID Folder Drive Foto (Opsional)</label>' +
+        '<input class="input mono" id="setup-foto-id" value="' + esc(diag.driveFolderFotoConfigured ? diag.driveFolderFotoId : '') + '" placeholder="ID Folder Drive Foto"></div>' +
+      '</div>' +
+      '<div class="row-gap">' +
+        '<button type="button" class="btn btn-secondary" id="btn-setup-test">Uji Koneksi</button>' +
+        '<button type="button" class="btn btn-primary" id="btn-setup-run">Simpan & Auto-Setup 8 Tab</button>' +
+      '</div>' +
+      '<div id="setup-diag-out" class="text-body-xs"></div>' +
+      '</section>';
+
+    document.getElementById('btn-setup-test').addEventListener('click', function () {
+      const payload = {
+        spreadsheetId: document.getElementById('setup-ss-id').value.trim(),
+        driveFolderQrId: document.getElementById('setup-qr-id').value.trim(),
+        driveFolderFotoId: document.getElementById('setup-foto-id').value.trim()
+      };
+      runWithFeedback({
+        loadingTitle: 'Menguji Koneksi',
+        loadingDesc: 'Memeriksa akses Google Sheets & Drive…',
+        task: function () { return api('apiTestStorageConnection', payload); },
+        successTitle: 'Uji Koneksi Selesai',
+        successDesc: function (res) { return 'Sheets: ' + res.spreadsheet.message; },
+        autoCloseMs: 2400
+      }).then(function (res) {
+        document.getElementById('setup-diag-out').innerHTML =
+          '<div class="banner ' + (res.spreadsheet.ok ? 'banner-success' : 'banner-danger') + '">' +
+          '<span>Sheets: ' + esc(res.spreadsheet.message) + '</span></div>';
+      }).catch(function () {});
+    });
+
+    document.getElementById('btn-setup-run').addEventListener('click', function () {
+      const payload = {
+        spreadsheetId: document.getElementById('setup-ss-id').value.trim(),
+        driveFolderQrId: document.getElementById('setup-qr-id').value.trim(),
+        driveFolderFotoId: document.getElementById('setup-foto-id').value.trim()
+      };
+      runWithFeedback({
+        loadingTitle: 'Menyiapkan Database',
+        loadingDesc: 'Membentuk 8 tab & data sampel…',
+        task: function () {
+          return api('apiSaveStorageIds', payload)
+            .then(function () { return api('apiRunSetupDatabase', true); })
+            .then(function () {
+              resetAllCaches('SETUP_DATABASE');
+              return bootstrapApp('');
+            });
+        },
+        successTitle: 'Database Siap',
+        successDesc: '8 Tab & data sampel berhasil disiapkan.',
+        autoCloseMs: 2400
+      }).catch(function () {});
+    });
+  }
+
+  function renderAccessDeniedScreen(root) {
+    root.innerHTML = '<section class="card center-box col-gap">' +
+      '<div class="banner banner-danger"><strong>Akses Portal Internal Terbatas</strong></div>' +
+      '<h1 class="text-title-lg" style="margin:0;">Akun belum terdaftar</h1>' +
+      '<p class="text-body-xs muted" style="margin:0;">Email <strong>' + esc(AppState.deniedEmail || '-') + '</strong> belum terdaftar aktif di tab <code>Users</code>. Hubungi Admin sekolah atau buka Portal Orang Tua.</p>' +
+      '<div class="row-gap">' +
+        '<button type="button" class="btn btn-primary" id="btn-switch-parent-portal">Buka Portal Orang Tua</button>' +
+      '</div></section>';
+    document.getElementById('btn-switch-parent-portal').addEventListener('click', function () {
+      resetAllCaches('SWITCH_PUBLIC_PORTAL');
+      AppState.forcedPublicPortal = true;
+      AppState.portalMode = 'ORTU';
+      AppState.user = null;
+      AppState.mockRole = '';
+      renderCurrentView('parent', true);
+    });
+  }
+
+  function bootstrapApp(mockRole) {
+    const portalHint = (AppState.forcedPublicPortal || (AppState.portalMode === 'ORTU' && !mockRole)) ? 'ORTU' : '';
+    return api('apiGetBootstrap', { portalHint: portalHint, mockRole: mockRole || '' }).then(function (data) {
+      const sessionKey = data.portalMode + '|' + ((data.user && data.user.email) || data.email || 'ANON') + '|' + ((data.user && data.user.role) || 'NONE');
+      syncCacheVersions(data.appBuildVersion, data.dataVersion, sessionKey);
+
+      AppState.portalMode = data.portalMode;
+      if (data.portalMode === 'ORTU' && !mockRole) {
+        AppState.forcedPublicPortal = true;
+      }
+      AppState.configError = data.configError || '';
+      AppState.deniedEmail = data.email || '';
+      AppState.settings = data.settings || {};
+      AppState.schoolName = data.schoolName || 'SADIQ Maros';
+      AppState.schoolCoords = data.schoolCoords || { lat: -5.0445, lng: 119.571671 };
+      AppState.user = data.user || null;
+      AppState.armadaRute = data.armadaRute || [];
+      AppState.siswaLookup = data.siswaLookup || [];
+      AppState.manifestConfigs = data.manifestConfigs || [];
+      AppState.activeTrip = data.activeTrip || null;
+      AppState.liveMonitor = data.liveMonitor || null;
+      AppState.storageDiagnostics = data.storageDiagnostics || null;
+
+      if (data.liveMonitor) setCachedData('monitor:' + (mockRole || ''), data.liveMonitor);
+
+      const hdrSchool = document.getElementById('hdr-school-name');
+      if (hdrSchool) hdrSchool.textContent = AppState.schoolName;
+
+      updateHeaderChrome();
+      const renderPromise = renderCurrentView(null, false);
+      if (window.ShuttleSync) window.ShuttleSync.updatePill();
+      finishInitialBoot();
+      return renderPromise;
+    }).catch(function (err) {
+      finishInitialBoot();
+      const root = document.getElementById('view-root');
+      if (root) {
+        root.innerHTML = '<section class="card center-box col-gap">' +
+          '<div class="banner banner-danger"><strong>Gagal Memuat Aplikasi</strong></div>' +
+          '<p class="text-body-xs" style="margin:0;">' + esc(err.message) + '</p>' +
+          '<button type="button" class="btn btn-primary" id="btn-retry-boot">Muat Ulang</button></section>';
+        document.getElementById('btn-retry-boot').addEventListener('click', function () { bootstrapApp(mockRole); });
+      }
+    });
+  }
+
+  function showFatalDiagnostic(errMessage) {
+    finishInitialBoot();
+    hidePageTransitionLayer();
+    hideModalFeedback();
+    hideQuickFeedback();
+    const root = document.getElementById('view-root');
+    if (!root) return;
+    root.innerHTML = '<section class="card center-box col-gap">' +
+      '<div class="banner banner-danger"><strong>Terjadi Kesalahan Aplikasi</strong></div>' +
+      '<p class="text-body-xs" style="margin:0;">' + esc(errMessage || 'Terjadi gangguan pada skrip halaman.') + '</p>' +
+      '<button type="button" class="btn btn-primary" id="btn-fatal-reload">Muat Ulang</button></section>';
+    const reloadBtn = document.getElementById('btn-fatal-reload');
+    if (reloadBtn) reloadBtn.addEventListener('click', function () { bootstrapApp(''); });
+  }
+
+  window.addEventListener('error', function (ev) {
+    hideModalFeedback();
+    hidePageTransitionLayer();
+    const shell = document.getElementById('app-shell');
+    if (shell && shell.classList.contains('is-booting')) {
+      showFatalDiagnostic((ev && ev.message) || 'Kesalahan runtime JavaScript.');
+    }
+  });
+
+  window.addEventListener('unhandledrejection', function (ev) {
+    hideModalFeedback();
+    hidePageTransitionLayer();
+    const msg = ev && ev.reason && ev.reason.message ? ev.reason.message : String((ev && ev.reason) || '');
+    const shell = document.getElementById('app-shell');
+    if (shell && shell.classList.contains('is-booting')) {
+      showFatalDiagnostic(msg || 'Gagal memuat data awal.');
+    }
+  });
+
+  function detectInitialPortalAndBoot() {
+    let urlPortal = '';
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      if (String(params.get('portal') || '').toLowerCase() === 'ortu') urlPortal = 'ORTU';
+    } catch (ignore) {}
+
+    if (urlPortal === 'ORTU') {
+      AppState.forcedPublicPortal = true;
+      AppState.portalMode = 'ORTU';
+      bootstrapApp('');
+      return;
+    }
+
+    if (typeof google !== 'undefined' && google.script && google.script.url && typeof google.script.url.getLocation === 'function') {
+      let settled = false;
+      const timer = setTimeout(function () {
+        if (!settled) {
+          settled = true;
+          bootstrapApp('');
+        }
+      }, 600);
+      try {
+        google.script.url.getLocation(function (loc) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const p = loc && loc.parameter && loc.parameter.portal ? String(loc.parameter.portal).toLowerCase() : '';
+          if (p === 'ortu') {
+            AppState.forcedPublicPortal = true;
+            AppState.portalMode = 'ORTU';
+          }
+          bootstrapApp('');
+        });
+      } catch (ignore) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          bootstrapApp('');
+        }
+      }
+    } else {
+      bootstrapApp('');
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    applyTheme(localStorage.getItem(THEME_KEY) || 'light');
+
+    const ptCancel = document.getElementById('pt-cancel-btn');
+    if (ptCancel) ptCancel.addEventListener('click', hidePageTransitionLayer);
+
+    const fbClose = document.getElementById('fb-close-btn');
+    if (fbClose) fbClose.addEventListener('click', hideModalFeedback);
+
+    const fbDlg = document.getElementById('action-feedback-modal');
+    if (fbDlg) {
+      fbDlg.addEventListener('cancel', function () {
+        hideModalFeedback();
+      });
+    }
+
+    const themeBtn = document.getElementById('btn-theme-toggle');
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function () {
+        const cur = document.documentElement.getAttribute('data-theme') || 'light';
+        const next = cur === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+        showModalToast({
+          state: 'info',
+          title: next === 'dark' ? 'Mode Gelap Aktif' : 'Mode Terang Aktif',
+          autoCloseMs: 1800
+        });
+      });
+    }
+
+    const refreshBtn = document.getElementById('btn-hdr-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', triggerGlobalRefresh);
+
+    const settingsMenu = document.getElementById('settings-menu');
+    const settingsBtn = document.getElementById('btn-settings-menu');
+    if (settingsBtn && settingsMenu) {
+      settingsBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        settingsMenu.classList.toggle('active');
+      });
+      settingsMenu.querySelectorAll('[data-refresh-sec]').forEach(function (opt) {
+        opt.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          const sec = Number(opt.getAttribute('data-refresh-sec'));
+          startAutoRefresh(sec);
+          settingsMenu.classList.remove('active');
+          showModalToast({
+            state: 'success',
+            title: 'Refresh Otomatis Diatur',
+            desc: sec === 0 ? 'Dimatikan.' : ('Tiap ' + sec + ' detik.'),
+            autoCloseMs: 1800
+          });
+        });
+      });
+      document.addEventListener('click', function (ev) {
+        if (!settingsMenu.contains(ev.target)) settingsMenu.classList.remove('active');
+      });
+    }
+    const savedRefresh = localStorage.getItem(REFRESH_KEY);
+    startAutoRefresh(savedRefresh !== null ? Number(savedRefresh) : 30);
+
+    const closeBtn = document.getElementById('dlg-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeDialog);
+
+    const roleBtn = document.getElementById('btn-role-sim');
+    if (roleBtn) roleBtn.addEventListener('click', openRoleSimulatorDialog);
+
+    detectInitialPortalAndBoot();
+  });
+
+  function openManifestConfigDialog(existingConfig, onSaved) {
+    const isEdit = Boolean(existingConfig && existingConfig.idManifest);
+    const rutes = AppState.armadaRute || [];
+    const siswaList = (AppState.siswaLookup || []).slice().sort(function (a, b) {
+      return Number(a.urutanJemput || 999) - Number(b.urutanJemput || 999) || String(a.namaSiswa).localeCompare(String(b.namaSiswa));
+    });
+    const curRute = (existingConfig && existingConfig.idRute) || (rutes[0] ? rutes[0].ID_Rute : '');
+    const curSesi = (existingConfig && existingConfig.sesi) || 'PAGI';
+    const curLabel = (existingConfig && existingConfig.labelManifest) || '';
+
+    const selectedMap = {};
+    if (existingConfig && Array.isArray(existingConfig.nisList)) {
+      existingConfig.nisList.forEach(function (n) { selectedMap[String(n)] = true; });
+    } else {
+      siswaList.forEach(function (s) {
+        if ((curSesi === 'PAGI' && s.idRutePagi === curRute) ||
+            (curSesi === 'PULANG' && s.idRutePulang === curRute) ||
+            (curSesi === 'KEDUANYA' && (s.idRutePagi === curRute || s.idRutePulang === curRute))) {
+          selectedMap[String(s.nis)] = true;
+        }
+      });
+    }
+
+    const ruteOpts = rutes.map(function (r) {
+      return { value: r.ID_Rute, label: r.Nama_Rute + ' (' + r.Nama_Mobil + ')' };
+    });
+    const sesiOpts = [
+      { value: 'PAGI', label: 'Penjemputan (Pagi)' },
+      { value: 'PULANG', label: 'Pengantaran (Pulang)' },
+      { value: 'KEDUANYA', label: 'Pagi & Pulang (Fleksibel)' }
+    ];
+
+    const renderRowsHtml = function (q) {
+      const term = String(q || '').trim().toLowerCase();
+      const filtered = siswaList.filter(function (s) {
+        if (!term) return true;
+        return String(s.namaSiswa).toLowerCase().indexOf(term) !== -1 ||
+          String(s.kelas).toLowerCase().indexOf(term) !== -1 ||
+          String(s.nis).toLowerCase().indexOf(term) !== -1;
+      });
+      if (!filtered.length) return '<div class="text-caption muted" style="padding:var(--spacing-xs);">Tidak ada siswa yang cocok.</div>';
+      return filtered.map(function (s) {
+        const checked = Boolean(selectedMap[String(s.nis)]);
+        return '<button type="button" class="mnf-check-row" data-mnf-nis="' + esc(s.nis) + '" aria-pressed="' + checked + '">' +
+          '<div style="min-width:0;flex:1;">' +
+            '<div class="text-label-sm">' + esc(s.namaSiswa) + '</div>' +
+            '<div class="text-caption muted">' + esc(s.kelas + ' · NIS ' + s.nis) + '</div>' +
+          '</div>' +
+          '<span class="mnf-check-box" aria-hidden="true">' +
+            (checked ? '<svg class="icon-sm"><use href="#i-check"></use></svg>' : '') +
+          '</span>' +
+        '</button>';
+      }).join('');
+    };
+
+    const countSelected = function () {
+      return Object.keys(selectedMap).filter(function (k) { return selectedMap[k]; }).length;
+    };
+
+    showDialog({
+      title: isEdit ? 'Konfigurasi Ulang Manifest' : 'Buat Konfigurasi Manifest Baru',
+      html: '<div class="col-gap">' +
+        '<div class="field">' +
+          '<label class="field-label" for="mnf-label-input">Label / Nama Manifest (Akses Cepat)</label>' +
+          '<input class="input" id="mnf-label-input" value="' + esc(curLabel) + '" placeholder="Contoh: Kloter 1 — Maros Kota Pagi">' +
+        '</div>' +
+        '<div class="form-grid-2">' +
+          '<div class="field"><label class="field-label" for="mnf-rute">Rute & Armada</label>' +
+            renderSelect({ id: 'mnf-rute', value: curRute, options: ruteOpts, placeholder: 'Pilih Rute…' }) +
+          '</div>' +
+          '<div class="field"><label class="field-label" for="mnf-sesi">Sesi</label>' +
+            renderSelect({ id: 'mnf-sesi', value: curSesi, options: sesiOpts }) +
+          '</div>' +
+        '</div>' +
+        '<div class="col-gap">' +
+          '<div class="toolbar-row">' +
+            '<label class="field-label" for="mnf-search-stu" style="margin:0;">Daftar Siswa Manifest</label>' +
+            '<span class="badge badge-brand badge-xs" id="mnf-sel-count">' + countSelected() + ' siswa dipilih</span>' +
+          '</div>' +
+          '<div class="row-gap">' +
+            '<input class="input" id="mnf-search-stu" placeholder="Cari siswa / kelas / NIS…" style="flex:1;min-width:140px;">' +
+            '<button type="button" class="btn btn-secondary btn-compact" id="btn-mnf-default">Default Rute</button>' +
+            '<button type="button" class="btn btn-secondary btn-compact" id="btn-mnf-all">Semua</button>' +
+            '<button type="button" class="btn btn-ghost btn-compact" id="btn-mnf-clear">Reset</button>' +
+          '</div>' +
+          '<div class="mnf-student-list" id="mnf-student-list">' + renderRowsHtml('') + '</div>' +
+        '</div>' +
+      '</div>',
+      onMount: function (bodyEl) {
+        const listEl = bodyEl.querySelector('#mnf-student-list');
+        const countEl = bodyEl.querySelector('#mnf-sel-count');
+        const searchEl = bodyEl.querySelector('#mnf-search-stu');
+
+        const repaintRows = function () {
+          listEl.innerHTML = renderRowsHtml(searchEl.value);
+          countEl.textContent = countSelected() + ' siswa dipilih';
+          listEl.querySelectorAll('[data-mnf-nis]').forEach(function (rowBtn) {
+            rowBtn.addEventListener('click', function () {
+              const nis = rowBtn.getAttribute('data-mnf-nis');
+              const nextState = !selectedMap[nis];
+              if (nextState) selectedMap[nis] = true;
+              else delete selectedMap[nis];
+              rowBtn.setAttribute('aria-pressed', String(nextState));
+              const box = rowBtn.querySelector('.mnf-check-box');
+              if (box) box.innerHTML = nextState ? '<svg class="icon-sm"><use href="#i-check"></use></svg>' : '';
+              countEl.textContent = countSelected() + ' siswa dipilih';
+            });
+          });
+        };
+
+        repaintRows();
+        searchEl.addEventListener('input', repaintRows);
+
+        bodyEl.querySelector('#btn-mnf-default').addEventListener('click', function () {
+          const pickedRute = getSelectValue('mnf-rute');
+          const pickedSesi = getSelectValue('mnf-sesi');
+          Object.keys(selectedMap).forEach(function (k) { delete selectedMap[k]; });
+          siswaList.forEach(function (s) {
+            if ((pickedSesi === 'PAGI' && s.idRutePagi === pickedRute) ||
+                (pickedSesi === 'PULANG' && s.idRutePulang === pickedRute) ||
+                (pickedSesi === 'KEDUANYA' && (s.idRutePagi === pickedRute || s.idRutePulang === pickedRute))) {
+              selectedMap[String(s.nis)] = true;
+            }
+          });
+          repaintRows();
+        });
+
+        bodyEl.querySelector('#btn-mnf-all').addEventListener('click', function () {
+          siswaList.forEach(function (s) { selectedMap[String(s.nis)] = true; });
+          repaintRows();
+        });
+
+        bodyEl.querySelector('#btn-mnf-clear').addEventListener('click', function () {
+          Object.keys(selectedMap).forEach(function (k) { delete selectedMap[k]; });
+          repaintRows();
+        });
+      },
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Simpan Konfigurasi',
+          className: 'btn-primary',
+          onClick: function () {
+            const labelManifest = document.getElementById('mnf-label-input').value.trim();
+            const idRute = getSelectValue('mnf-rute');
+            const sesi = getSelectValue('mnf-sesi');
+            const nisList = siswaList
+              .filter(function (s) { return Boolean(selectedMap[String(s.nis)]); })
+              .map(function (s) { return String(s.nis); });
+
+            if (!labelManifest) {
+              setDialogError('Label / Nama Manifest wajib diisi.');
+              return;
+            }
+            if (!idRute) {
+              setDialogError('Rute & Armada wajib dipilih.');
+              return;
+            }
+            if (!nisList.length) {
+              setDialogError('Pilih minimal 1 siswa untuk manifest ini.');
+              return;
+            }
+
+            closeDialog();
+            const mockRole = AppState.mockRole || '';
+            const payload = {
+              idManifest: isEdit ? existingConfig.idManifest : '',
+              labelManifest: labelManifest,
+              idRute: idRute,
+              sesi: sesi,
+              nisList: nisList
+            };
+            runWithFeedback({
+              loadingTitle: 'Menyimpan Konfigurasi',
+              loadingDesc: labelManifest,
+              task: function () { return api('apiSaveManifestConfig', payload, mockRole); },
+              successTitle: 'Manifest Tersimpan',
+              successDesc: labelManifest + ' (' + nisList.length + ' siswa)',
+              autoCloseMs: 2000
+            }).then(function (res) {
+              AppState.manifestConfigs = (res && res.manifestConfigs) || [];
+              invalidateCache('master');
+              if (typeof onSaved === 'function') onSaved(res.item, AppState.manifestConfigs);
+            }).catch(function () {});
+          }
+        }
+      ]
+    });
+  }
+
+  window.ShuttleApp = {
+    state: AppState,
+    cache: ShuttleCache,
+    SCHOOL_LOGO_URL: SCHOOL_LOGO_URL,
+    nextNavToken: nextNavToken,
+    getNavToken: getNavToken,
+    isNavActive: isNavActive,
+    finishInitialBoot: finishInitialBoot,
+    showPageLoader: showPageLoader,
+    hidePageLoader: hidePageTransitionLayer,
+    esc: esc,
+    formatDateID: formatDateID,
+    todayIsoLocal: todayIsoLocal,
+    toBool: toBool,
+    api: api,
+    toast: toast,
+    setDialogError: setDialogError,
+    showModalFeedback: showModalFeedback,
+    hideModalFeedback: hideModalFeedback,
+    showQuickFeedback: showModalToast,
+    showModalToast: showModalToast,
+    hideQuickFeedback: hideQuickFeedback,
+    runWithFeedback: runWithFeedback,
+    showDialog: showDialog,
+    closeDialog: closeDialog,
+    confirmDialog: confirmDialog,
+    openManifestConfigDialog: openManifestConfigDialog,
+    renderSelect: renderSelect,
+    renderDatePicker: renderDatePicker,
+    bindCustomInputs: bindCustomInputs,
+    getSelectValue: getSelectValue,
+    renderCurrentView: renderCurrentView,
+    bootstrapApp: bootstrapApp
+  };
+})();
+</script>

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <title>School Shuttle Tracker — SADIQ</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232ca444'/%3E%3Ccircle cx='11' cy='22' r='2.5' fill='%23fff'/%3E%3Ccircle cx='21' cy='22' r='2.5' fill='%23fff'/%3E%3Cpath d='M7 18v-5a3 3 0 0 1 3-3h9.5a3 3 0 0 1 2.7 1.7L24 15v3H7z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <?!= include_('tokens'); ?>
+  <?!= include_('style'); ?>
+</head>
+<body>
+  <?!= include_('icons'); ?>
+
+  <div class="boot-splash no-print" id="app-boot-splash" role="status" aria-live="polite">
+    <div class="boot-splash-card">
+      <img src="https://lh3.googleusercontent.com/d/1r4aimU3nHNV_-cetkId_eHI3CrAf_jjO"
+           alt="Logo Sekolah Alam Darul Istiqamah"
+           class="boot-splash-logo"
+           onerror="this.style.display='none';document.getElementById('boot-logo-fallback').hidden=false;">
+      <span class="brand-mark boot-splash-fallback" id="boot-logo-fallback" hidden>
+        <svg class="icon-lg" aria-hidden="true"><use href="#i-logo"></use></svg>
+      </span>
+      <h1 class="text-title-lg" style="margin:0;">School Shuttle Tracker</h1>
+      <p class="text-body-xs muted" style="margin:0;">Sekolah Alam Darul Istiqamah (SADIQ)</p>
+      <div class="fb-spinner" aria-hidden="true" style="margin-top:var(--spacing-xs);"></div>
+      <span class="text-caption muted">Menyiapkan sesi & data armada…</span>
+    </div>
+  </div>
+
+  <div class="app-shell is-booting" id="app-shell">
+    <header class="app-header no-print">
+      <div class="header-inner">
+        <div class="header-left">
+          <img src="https://lh3.googleusercontent.com/d/1r4aimU3nHNV_-cetkId_eHI3CrAf_jjO"
+               alt="Logo Sekolah Alam Darul Istiqamah"
+               class="school-logo"
+               id="hdr-school-logo"
+               onerror="this.style.display='none';document.getElementById('hdr-logo-fallback').hidden=false;">
+          <span class="brand-mark" id="hdr-logo-fallback" hidden>
+            <svg class="icon-sm" aria-hidden="true"><use href="#i-logo"></use></svg>
+          </span>
+          <div class="brand-meta">
+            <div class="brand-title-row">
+              <strong class="brand-title">Shuttle Tracker</strong>
+              <span class="badge badge-brand badge-xs" id="hdr-user-role" hidden></span>
+            </div>
+            <div class="brand-sub text-caption muted" id="hdr-school-name">SADIQ Maros</div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <span class="badge sync-pill-compact badge-neutral" id="hdr-sync-pill" hidden>
+            <svg class="icon-sm" aria-hidden="true"><use href="#i-sync"></use></svg>
+            <span id="hdr-sync-text">Tersinkron</span>
+          </span>
+
+          <button type="button" class="btn btn-secondary btn-compact" id="btn-role-sim" aria-label="Simulasi Peran" hidden>
+            <svg class="icon-sm" aria-hidden="true"><use href="#i-shield"></use></svg>
+            <span id="hdr-role-label" class="role-label-text">Mock User</span>
+          </button>
+
+          <button type="button" class="icon-btn" id="btn-hdr-refresh" aria-label="Segarkan data">
+            <svg class="icon-sm" aria-hidden="true"><use href="#i-sync"></use></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btn-theme-toggle" aria-label="Ganti tema terang atau gelap">
+            <svg class="icon-sm theme-icon-svg" aria-hidden="true"><use href="#i-moon"></use></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btn-settings-menu" aria-label="Pengaturan refresh otomatis">
+            <svg class="icon-sm" aria-hidden="true"><use href="#i-settings"></use></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="settings-menu" id="settings-menu" role="menu" aria-label="Pengaturan Refresh Otomatis">
+        <div class="text-overline muted" style="margin-bottom:var(--spacing-xs);">Refresh Otomatis</div>
+        <div class="col-gap" id="auto-refresh-options">
+          <button type="button" class="s-select-option" data-refresh-sec="0" aria-selected="false"><span>Matikan</span></button>
+          <button type="button" class="s-select-option" data-refresh-sec="15" aria-selected="false"><span>15 Detik</span></button>
+          <button type="button" class="s-select-option" data-refresh-sec="30" aria-selected="true"><span>30 Detik</span></button>
+          <button type="button" class="s-select-option" data-refresh-sec="60" aria-selected="false"><span>1 Menit</span></button>
+          <button type="button" class="s-select-option" data-refresh-sec="300" aria-selected="false"><span>5 Menit</span></button>
+        </div>
+      </div>
+    </header>
+
+    <nav class="app-nav-bar no-print" id="header-nav-wrap" aria-label="Navigasi utama" hidden>
+      <div class="app-nav-inner" id="app-nav"></div>
+    </nav>
+
+    <main class="app-main" id="app-main" tabindex="-1">
+      <div class="main-container" id="view-root"></div>
+    </main>
+  </div>
+
+  <div class="page-transition-layer no-print" id="page-transition-layer" role="status" aria-live="polite" hidden>
+    <div class="page-transition-box">
+      <div class="fb-spinner" aria-hidden="true"></div>
+      <div class="text-title-sm" id="pt-title">Memuat Laman…</div>
+      <div class="text-caption muted" id="pt-desc">Menarik data & menyiapkan tampilan</div>
+      <button type="button" class="btn btn-secondary btn-compact" id="pt-cancel-btn" hidden>Tutup</button>
+    </div>
+  </div>
+
+  <dialog class="feedback-dialog no-print" id="action-feedback-modal" aria-labelledby="fb-title">
+    <div class="feedback-card">
+      <div id="fb-icon-wrap" class="fb-icon-wrap"></div>
+      <h2 class="text-title-md" id="fb-title" style="margin:0;">Memproses…</h2>
+      <p class="text-body-xs muted" id="fb-desc" style="margin:0;"></p>
+      <button type="button" class="btn btn-secondary btn-compact" id="fb-close-btn" hidden>Tutup</button>
+    </div>
+  </dialog>
+
+  <div class="feedback-float no-print" id="action-feedback-float" role="status" aria-live="polite" hidden>
+    <div class="feedback-float-card" id="fbf-card">
+      <div id="fbf-icon" class="fbf-icon"></div>
+      <div class="fbf-body">
+        <div class="text-label-sm" id="fbf-title"></div>
+        <div class="text-caption muted" id="fbf-desc" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-host no-print" id="toast-host" aria-live="polite"></div>
+
+  <dialog class="app-dialog" id="app-dialog" aria-labelledby="dlg-title">
+    <div class="dialog-head">
+      <h2 class="text-title-md" id="dlg-title" style="margin:0;">Konfirmasi</h2>
+      <button type="button" class="btn btn-ghost btn-icon" id="dlg-close" aria-label="Tutup dialog">
+        <svg class="icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+    <div class="banner banner-danger text-body-xs" id="dlg-inline-error" style="margin-bottom:var(--spacing-sm);" hidden></div>
+    <div id="dlg-body" class="text-body-sm"></div>
+    <div class="dialog-actions" id="dlg-actions"></div>
+  </dialog>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" crossorigin=""></script>
+
+  <?!= include_('js-core'); ?>
+  <?!= include_('js-sync'); ?>
+  <?!= include_('js-map'); ?>
+  <?!= include_('js-verify'); ?>
+  <?!= include_('js-driver'); ?>
+  <?!= include_('js-parent'); ?>
+  <?!= include_('js-monitor'); ?>
+  <?!= include_('js-admin'); ?>
+  <?!= include_('js-reports'); ?>
+</body>
+</html>

@@ -1,0 +1,548 @@
+<script>
+(function () {
+  'use strict';
+
+  let mobileMonPane = 'map';
+  let isMonMapFullscreen = false;
+
+  function renderCommandCenter(root, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (!window.ShuttleApp.isNavActive(token)) return Promise.resolve();
+
+    const esc = window.ShuttleApp.esc;
+    const u = window.ShuttleApp.state.user || {};
+    const isDriverView = u.role === 'DRIVER';
+    const canFullscreen = ['ADMIN', 'MANAGER', 'GURU'].indexOf(u.role) !== -1;
+    if (!canFullscreen) isMonMapFullscreen = false;
+
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const cachedMon = window.ShuttleApp.cache.get('monitor:' + mockRole, 60000);
+    if (!window.ShuttleApp.state.liveMonitor && cachedMon) {
+      window.ShuttleApp.state.liveMonitor = cachedMon;
+    }
+
+    const paintMonitor = function (mon) {
+      const fleets = mon.fleets || [];
+      const exceptions = mon.exceptionsToday || [];
+      const activeFleets = fleets.filter(function (f) { return Boolean(f.activeTrip); });
+      const onboardTotal = fleets.reduce(function (acc, f) { return acc + (f.activeTrip ? f.activeTrip.naikCount : 0); }, 0);
+      const droppedTotal = fleets.reduce(function (acc, f) { return acc + (f.activeTrip ? f.activeTrip.turunCount : 0); }, 0);
+
+      const buildFleetCardHtml = function (f, inDrawer) {
+        const tr = f.activeTrip;
+        const g = f.gps || {};
+        const attr = inDrawer ? ('data-fs-focus-bus="' + esc(f.idMobil) + '"') : ('data-focus-bus="' + esc(f.idMobil) + '"');
+        return '<div class="data-card" ' + attr + ' style="cursor:pointer;">' +
+          '<div class="data-card-head">' +
+            '<div class="data-card-titles">' +
+              '<div class="data-card-title">' + esc(f.namaMobil) + '</div>' +
+              '<div class="data-card-sub">' + esc(f.platNomor) + ' · ' + (tr ? esc(tr.idRute) : 'Siaga') + '</div>' +
+            '</div>' +
+            '<span class="badge badge-xs ' + (tr ? 'badge-brand' : 'badge-neutral') + '">' + (tr ? esc(tr.sesi + ' · AKTIF') : 'SIAGA') + '</span>' +
+          '</div>' +
+          '<div class="data-card-meta">' +
+            '<div class="data-meta-item"><span class="data-meta-label">Posisi</span><span class="data-meta-val">' + esc(g.checkpoint || 'Siaga di Sekolah') + '</span></div>' +
+            '<div class="data-meta-item"><span class="data-meta-label">Siswa</span><span class="data-meta-val">' + (tr ? (tr.naikCount + ' naik · ' + tr.turunCount + ' turun') : '-') + '</span></div>' +
+          '</div>' +
+        '</div>';
+      };
+
+      const fleetRowsHtml = fleets.map(function (f) { return buildFleetCardHtml(f, false); }).join('');
+      const drawerFleetRowsHtml = fleets.map(function (f) { return buildFleetCardHtml(f, true); }).join('');
+
+      const excRowsHtml = exceptions.map(function (ex) {
+        return '<div class="data-card">' +
+          '<div class="data-card-head">' +
+            '<div class="data-card-titles">' +
+              '<div class="data-card-title">' + esc(ex.namaSiswa) + '</div>' +
+              '<div class="data-card-sub">' + esc(ex.kelas) + ' · ' + esc(ex.sesi) + '</div>' +
+            '</div>' +
+            '<span class="badge badge-xs badge-warning">' + esc(ex.alasan) + '</span>' +
+          '</div>' +
+          '<div class="data-card-foot">' +
+            '<span class="text-caption muted" style="margin-right:auto;">' + esc(ex.catatan || '-') + '</span>' +
+            '<button type="button" class="btn btn-ghost btn-compact" data-del-exc="' + esc(ex.idException) + '" aria-label="Hapus pengecualian ' + esc(ex.namaSiswa) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      const isMap = mobileMonPane === 'map';
+      const isFleets = mobileMonPane === 'fleets';
+      const isExc = mobileMonPane === 'exc';
+
+      root.innerHTML = '<div class="col-gap">' +
+        '<div class="stat-strip">' +
+          '<div class="stat-cell"><span class="stat-cell-label">Armada</span><span class="stat-cell-val" style="color:var(--text-brand);">' + activeFleets.length + '/' + fleets.length + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Naik</span><span class="stat-cell-val">' + onboardTotal + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Turun</span><span class="stat-cell-val" style="color:var(--text-success);">' + droppedTotal + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Izin</span><span class="stat-cell-val" style="color:var(--text-warning);">' + exceptions.length + '</span></div>' +
+        '</div>' +
+
+        '<div class="mobile-subtabs" role="tablist" aria-label="Sub-tampilan Monitor">' +
+          '<button type="button" class="mobile-subtab-btn" data-mon-pane="map" aria-selected="' + isMap + '">Peta</button>' +
+          '<button type="button" class="mobile-subtab-btn" data-mon-pane="fleets" aria-selected="' + isFleets + '">Armada (' + fleets.length + ')</button>' +
+          '<button type="button" class="mobile-subtab-btn" data-mon-pane="exc" aria-selected="' + isExc + '">Izin (' + exceptions.length + ')</button>' +
+        '</div>' +
+
+        '<div class="monitor-grid">' +
+          '<section id="mon-pane-map" class="card col-gap' + (isMap || isMonMapFullscreen ? '' : ' mobile-pane-hidden') + '">' +
+            '<div class="toolbar-row">' +
+              '<h1 class="text-title-sm" style="margin:0;">' + (isDriverView ? 'Peta Rute Saya' : 'Peta Sebaran Armada') + '</h1>' +
+              '<div class="row-gap">' +
+                (canFullscreen ? '<button type="button" class="btn btn-secondary btn-compact" id="btn-mon-fs"><svg class="icon-sm" aria-hidden="true"><use href="#i-expand"></use></svg><span>Layar Penuh</span></button>' : '') +
+                '<button type="button" class="btn btn-primary btn-compact" id="btn-mon-add-exc"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Input Izin</span></button>' +
+              '</div>' +
+            '</div>' +
+
+            '<div class="map-stage" id="mon-map-stage">' +
+              (canFullscreen ? (
+                '<div class="map-fs-topbar">' +
+                  '<div class="map-fs-pill">' +
+                    '<strong class="text-label-sm">Live Armada</strong>' +
+                    '<span class="badge badge-brand badge-xs">' + activeFleets.length + '/' + fleets.length + ' Aktif</span>' +
+                  '</div>' +
+                  '<div class="row-gap">' +
+                    '<button type="button" class="btn btn-secondary btn-compact" id="btn-mon-fs-refresh"><svg class="icon-sm" aria-hidden="true"><use href="#i-sync"></use></svg><span>Segarkan</span></button>' +
+                    '<button type="button" class="btn btn-secondary btn-compact" id="btn-mon-fs-exit"><svg class="icon-sm" aria-hidden="true"><use href="#i-compress"></use></svg><span>Keluar</span></button>' +
+                  '</div>' +
+                '</div>' +
+                '<button type="button" class="btn btn-primary btn-sm map-fs-fab" id="btn-mon-fs-fleet">' +
+                  '<svg class="icon-sm" aria-hidden="true"><use href="#i-bus"></use></svg><span>Armada (' + fleets.length + ')</span>' +
+                '</button>' +
+                '<div class="map-fs-drawer" id="mon-fs-drawer" hidden>' +
+                  '<div class="toolbar-row">' +
+                    '<strong class="text-title-sm">Sorot Armada di Peta</strong>' +
+                    '<button type="button" class="btn btn-ghost btn-compact" id="btn-mon-fs-drawer-close" aria-label="Tutup daftar armada"><svg class="icon-sm" aria-hidden="true"><use href="#i-close"></use></svg></button>' +
+                  '</div>' +
+                  '<div class="compact-list">' + (drawerFleetRowsHtml || '<div class="text-caption muted">Belum ada data armada.</div>') + '</div>' +
+                '</div>'
+              ) : '') +
+              '<div class="map-box map-box-lg" id="mon-live-map"></div>' +
+            '</div>' +
+          '</section>' +
+
+          '<div id="mon-pane-side" class="col-gap' + (isMap ? ' mobile-pane-hidden' : '') + '">' +
+            '<section id="mon-pane-fleets" class="card col-gap' + (isFleets ? '' : ' mobile-pane-hidden') + '">' +
+              '<div class="toolbar-row">' +
+                '<h2 class="text-title-sm" style="margin:0;">Armada (' + fleets.length + ')</h2>' +
+                '<span class="text-caption muted">Ketuk untuk sorot</span>' +
+              '</div>' +
+              '<div class="compact-list">' + (fleetRowsHtml || '<div class="text-caption muted">Belum ada data armada.</div>') + '</div>' +
+            '</section>' +
+
+            '<section id="mon-pane-exc" class="card col-gap' + (isExc ? '' : ' mobile-pane-hidden') + '">' +
+              '<div class="toolbar-row">' +
+                '<h2 class="text-title-sm" style="margin:0;">Izin Hari Ini</h2>' +
+                '<button type="button" class="btn btn-secondary btn-compact" id="btn-mon-add-exc-side"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Izin</span></button>' +
+              '</div>' +
+              '<div class="compact-list">' + (excRowsHtml || '<div class="text-caption muted">Tidak ada siswa izin hari ini.</div>') + '</div>' +
+            '</section>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+      const paintMap = function () {
+        const markers = [];
+        fleets.forEach(function (f, idx) {
+          if (f.gps && f.gps.lat && f.gps.lng) {
+            const isMoving = Boolean(f.activeTrip);
+            markers.push({
+              key: f.idMobil,
+              kind: 'bus',
+              label: f.namaMobil,
+              fleetCode: f.namaMobil,
+              fleetIndex: idx,
+              isMoving: isMoving,
+              lat: f.gps.lat,
+              lng: f.gps.lng,
+              popupHtml: '<strong>' + esc(f.namaMobil) + '</strong> (' + (isMoving ? 'Bergerak' : 'Siaga') + ')<br>' + esc(f.gps.checkpoint || 'Siaga')
+            });
+          }
+        });
+        window.ShuttleMap.renderMap('mon-live-map', {
+          schoolCoords: window.ShuttleApp.state.schoolCoords,
+          markers: markers
+        });
+      };
+
+      const switchMobilePane = function (nextPane) {
+        mobileMonPane = nextPane;
+        root.querySelectorAll('[data-mon-pane]').forEach(function (b) {
+          b.setAttribute('aria-selected', String(b.getAttribute('data-mon-pane') === nextPane));
+        });
+        const mapSec = document.getElementById('mon-pane-map');
+        const sideCol = document.getElementById('mon-pane-side');
+        const flSec = document.getElementById('mon-pane-fleets');
+        const exSec = document.getElementById('mon-pane-exc');
+        if (mapSec) mapSec.classList.toggle('mobile-pane-hidden', nextPane !== 'map');
+        if (sideCol) sideCol.classList.toggle('mobile-pane-hidden', nextPane === 'map');
+        if (flSec) flSec.classList.toggle('mobile-pane-hidden', nextPane !== 'fleets');
+        if (exSec) exSec.classList.toggle('mobile-pane-hidden', nextPane !== 'exc');
+        if (nextPane === 'map') setTimeout(paintMap, 30);
+      };
+
+      paintMap();
+
+      const monStageEl = document.getElementById('mon-map-stage');
+      const monDrawerEl = document.getElementById('mon-fs-drawer');
+
+      if (canFullscreen && isMonMapFullscreen && monStageEl) {
+        window.ShuttleMap.setFullscreenState(monStageEl, 'mon-live-map', true, function (active) {
+          isMonMapFullscreen = active;
+        });
+      }
+
+      if (canFullscreen) {
+        const fsBtn = document.getElementById('btn-mon-fs');
+        const fsExit = document.getElementById('btn-mon-fs-exit');
+        const fsRefresh = document.getElementById('btn-mon-fs-refresh');
+        const fsFleet = document.getElementById('btn-mon-fs-fleet');
+        const fsDrawerClose = document.getElementById('btn-mon-fs-drawer-close');
+
+        if (fsBtn) {
+          fsBtn.addEventListener('click', function () {
+            if (!isMap && window.innerWidth < 768) switchMobilePane('map');
+            isMonMapFullscreen = true;
+            window.ShuttleMap.setFullscreenState(monStageEl, 'mon-live-map', true, function (active) {
+              isMonMapFullscreen = active;
+            });
+          });
+        }
+        if (fsExit) {
+          fsExit.addEventListener('click', function () {
+            isMonMapFullscreen = false;
+            if (monDrawerEl) monDrawerEl.hidden = true;
+            window.ShuttleMap.exitFullscreen();
+          });
+        }
+        if (fsRefresh) {
+          fsRefresh.addEventListener('click', function () {
+            const curToken = window.ShuttleApp.getNavToken();
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Menyegarkan Peta Armada',
+              task: function () { return window.ShuttleApp.api('apiGetLiveMonitor', mockRole); },
+              successTitle: 'Peta Diperbarui',
+              autoCloseMs: 1800
+            }).then(function (monRes) {
+              window.ShuttleApp.state.liveMonitor = monRes;
+              window.ShuttleApp.cache.set('monitor:' + mockRole, monRes);
+              if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'monitor') return;
+              paintMonitor(monRes);
+            }).catch(function () {});
+          });
+        }
+        if (fsFleet && monDrawerEl) {
+          fsFleet.addEventListener('click', function () {
+            monDrawerEl.hidden = !monDrawerEl.hidden;
+          });
+        }
+        if (fsDrawerClose && monDrawerEl) {
+          fsDrawerClose.addEventListener('click', function () {
+            monDrawerEl.hidden = true;
+          });
+        }
+        root.querySelectorAll('[data-fs-focus-bus]').forEach(function (card) {
+          card.addEventListener('click', function () {
+            const idMobil = card.getAttribute('data-fs-focus-bus');
+            if (monDrawerEl) monDrawerEl.hidden = true;
+            window.ShuttleMap.focusAndBlinkMarker('mon-live-map', idMobil);
+          });
+        });
+      }
+
+      root.querySelectorAll('[data-mon-pane]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchMobilePane(btn.getAttribute('data-mon-pane'));
+        });
+      });
+
+      root.querySelectorAll('[data-focus-bus]').forEach(function (card) {
+        card.addEventListener('click', function () {
+          const idMobil = card.getAttribute('data-focus-bus');
+          if (window.innerWidth < 768 && mobileMonPane !== 'map') {
+            switchMobilePane('map');
+            setTimeout(function () {
+              window.ShuttleMap.focusAndBlinkMarker('mon-live-map', idMobil);
+            }, 80);
+          } else {
+            window.ShuttleMap.focusAndBlinkMarker('mon-live-map', idMobil);
+          }
+          window.ShuttleApp.showModalToast({
+            state: 'info',
+            title: 'Lokasi Armada Disorot',
+            desc: 'Pin peta diarahkan ke armada.',
+            autoCloseMs: 1800
+          });
+        });
+      });
+
+      const handleAddExc = function () {
+        openAddExceptionDialog(function () {
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.api('apiGetLiveMonitor', mockRole).then(function (res) {
+            window.ShuttleApp.state.liveMonitor = res;
+            window.ShuttleApp.cache.set('monitor:' + mockRole, res);
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'monitor') return;
+            paintMonitor(res);
+          }).catch(function () {});
+        });
+      };
+      const addBtn = document.getElementById('btn-mon-add-exc');
+      const addSideBtn = document.getElementById('btn-mon-add-exc-side');
+      if (addBtn) addBtn.addEventListener('click', handleAddExc);
+      if (addSideBtn) addSideBtn.addEventListener('click', handleAddExc);
+
+      root.querySelectorAll('[data-del-exc]').forEach(function (btn) {
+        btn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          const id = btn.getAttribute('data-del-exc');
+          window.ShuttleApp.confirmDialog('Hapus Pengecualian?', 'Status izin/batal jemput siswa ini akan dihapus.', 'Hapus', 'danger').then(function (ok) {
+            if (!ok) return;
+            const curToken = window.ShuttleApp.getNavToken();
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Menghapus Data',
+              loadingDesc: 'Memperbarui daftar pengecualian…',
+              task: function () {
+                return window.ShuttleApp.api('apiDeleteException', id, mockRole).then(function () {
+                  window.ShuttleApp.cache.invalidate('exceptions');
+                  window.ShuttleApp.cache.invalidate('reports');
+                  return window.ShuttleApp.api('apiGetLiveMonitor', mockRole);
+                });
+              },
+              successTitle: 'Data Dihapus',
+              autoCloseMs: 1800
+            }).then(function (res) {
+              window.ShuttleApp.state.liveMonitor = res;
+              window.ShuttleApp.cache.set('monitor:' + mockRole, res);
+              if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'monitor') return;
+              paintMonitor(res);
+            }).catch(function () {});
+          });
+        });
+      });
+    };
+
+    if (window.ShuttleApp.state.liveMonitor) {
+      paintMonitor(window.ShuttleApp.state.liveMonitor);
+      return Promise.resolve();
+    }
+
+    return window.ShuttleApp.api('apiGetLiveMonitor', mockRole).then(function (mon) {
+      window.ShuttleApp.state.liveMonitor = mon;
+      window.ShuttleApp.cache.set('monitor:' + mockRole, mon);
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'monitor') return;
+      paintMonitor(mon);
+    }).catch(function (e) {
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'monitor') return;
+      root.innerHTML = '<section class="card"><div class="banner banner-danger">' + esc(e.message) + '</div></section>';
+    });
+  }
+
+  function openAddExceptionDialog(onSaved) {
+    const siswaOpts = (window.ShuttleApp.state.siswaLookup || []).map(function (s) {
+      return { value: s.nis, label: s.namaSiswa + ' (' + s.kelas + ' · ' + s.nis + ')' };
+    });
+    const sesiOpts = [
+      { value: 'KEDUANYA', label: 'Pagi & Pulang (Seharian)' },
+      { value: 'PAGI', label: 'Sesi Pagi Saja' },
+      { value: 'PULANG', label: 'Sesi Pulang Saja' }
+    ];
+    const alasanOpts = [
+      { value: 'IZIN', label: 'Tidak Jadi Berangkat (Izin)' },
+      { value: 'SAKIT', label: 'Tidak Jadi Berangkat (Sakit)' },
+      { value: 'PINDAH_ARMADA', label: 'Pindah Armada' },
+      { value: 'DIJEMPUT_ORTU', label: 'Dijemput / Diantar Orang Tua' }
+    ];
+
+    window.ShuttleApp.showDialog({
+      title: 'Input Izin / Batal Jemput',
+      html: '<div class="col-gap">' +
+        '<div class="field"><label class="field-label" for="exc-nis">Pilih Siswa</label>' +
+          window.ShuttleApp.renderSelect({ id: 'exc-nis', value: siswaOpts[0] ? siswaOpts[0].value : '', options: siswaOpts, placeholder: 'Pilih Siswa…' }) +
+        '</div>' +
+        '<div class="form-grid-2">' +
+          '<div class="field"><label class="field-label" for="exc-tgl">Tanggal</label>' +
+            window.ShuttleApp.renderDatePicker({ id: 'exc-tgl', value: window.ShuttleApp.todayIsoLocal() }) +
+          '</div>' +
+          '<div class="field"><label class="field-label" for="exc-sesi">Sesi</label>' +
+            window.ShuttleApp.renderSelect({ id: 'exc-sesi', value: 'KEDUANYA', options: sesiOpts }) +
+          '</div>' +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="exc-alasan">Alasan</label>' +
+          window.ShuttleApp.renderSelect({ id: 'exc-alasan', value: 'DIJEMPUT_ORTU', options: alasanOpts }) +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="exc-catatan">Catatan Tambahan</label>' +
+          '<input class="input" id="exc-catatan" placeholder="Contoh: Konfirmasi WA Ibu pukul 06.10"></div>' +
+      '</div>',
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Simpan',
+          className: 'btn-primary',
+          onClick: function () {
+            const payload = {
+              nis: window.ShuttleApp.getSelectValue('exc-nis'),
+              tanggal: window.ShuttleApp.getSelectValue('exc-tgl'),
+              sesi: window.ShuttleApp.getSelectValue('exc-sesi'),
+              alasan: window.ShuttleApp.getSelectValue('exc-alasan'),
+              catatan: document.getElementById('exc-catatan').value.trim()
+            };
+            if (!payload.nis) {
+              window.ShuttleApp.setDialogError('Pilih siswa terlebih dahulu.');
+              return;
+            }
+            window.ShuttleApp.closeDialog();
+            const mockRole = window.ShuttleApp.state.mockRole || '';
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Menyimpan Izin',
+              loadingDesc: 'Memperbarui manifest perjalanan…',
+              task: function () { return window.ShuttleApp.api('apiSaveException', payload, mockRole); },
+              successTitle: 'Izin Tersimpan',
+              autoCloseMs: 1800
+            }).then(function () {
+              window.ShuttleApp.cache.invalidate('exceptions');
+              window.ShuttleApp.cache.invalidate('monitor');
+              window.ShuttleApp.cache.invalidate('reports');
+              if (onSaved) onSaved();
+            }).catch(function () {});
+          }
+        }
+      ]
+    });
+  }
+
+  function paintExceptionsShell(root, list) {
+    const esc = window.ShuttleApp.esc;
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const rows = list || [];
+    const counts = { IZIN: 0, SAKIT: 0, DIJEMPUT_ORTU: 0, LAINNYA: 0 };
+    rows.forEach(function (r) {
+      if (counts[r.alasan] !== undefined) counts[r.alasan]++;
+      else counts.LAINNYA++;
+    });
+
+    const cardsHtml = rows.map(function (ex) {
+      return '<article class="data-card exc-card-item">' +
+        '<div class="data-card-head">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(ex.namaSiswa) + '</div>' +
+            '<div class="data-card-sub">' + esc(ex.kelas) + ' · NIS ' + esc(ex.nis) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs badge-warning">' + esc(ex.alasan) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Tanggal</span><span class="data-meta-val">' + esc(window.ShuttleApp.formatDateID(ex.tanggal)) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Sesi</span><span class="data-meta-val">' + esc(ex.sesi) + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Catatan</span><span class="data-meta-val">' + esc(ex.catatan || '-') + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">Petugas</span><span class="data-meta-val">' + esc(ex.diinputOleh || '-') + '</span></div>' +
+        '</div>' +
+        '<div class="data-card-foot">' +
+          '<button type="button" class="btn btn-ghost btn-compact" data-exc-del="' + esc(ex.idException) + '" aria-label="Hapus pengecualian"><svg class="icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg><span>Hapus</span></button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<div class="stat-strip">' +
+        '<div class="stat-cell"><span class="stat-cell-label">Jemput Ortu</span><span class="stat-cell-val" style="color:var(--text-warning);">' + counts.DIJEMPUT_ORTU + '</span></div>' +
+        '<div class="stat-cell"><span class="stat-cell-label">Izin</span><span class="stat-cell-val" style="color:var(--text-brand);">' + counts.IZIN + '</span></div>' +
+        '<div class="stat-cell"><span class="stat-cell-label">Sakit</span><span class="stat-cell-val" style="color:var(--text-danger);">' + counts.SAKIT + '</span></div>' +
+        '<div class="stat-cell"><span class="stat-cell-label">Lainnya</span><span class="stat-cell-val">' + counts.LAINNYA + '</span></div>' +
+      '</div>' +
+
+      '<section class="card col-gap">' +
+        '<div class="toolbar-row">' +
+          '<input class="input" id="exc-search" placeholder="Cari siswa / alasan…" style="flex:1;min-width:160px;max-width:300px;">' +
+          '<button type="button" class="btn btn-primary btn-sm" id="btn-exc-new">' +
+            '<svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Tambah Izin</span>' +
+          '</button>' +
+        '</div>' +
+        (rows.length
+          ? '<div class="data-card-grid" id="exc-cards">' + cardsHtml + '</div>'
+          : '<div class="text-caption muted">Belum ada catatan izin / batal jemput.</div>') +
+      '</section>' +
+    '</div>';
+
+    document.getElementById('btn-exc-new').addEventListener('click', function () {
+      openAddExceptionDialog(function () {
+        renderExceptionsPage(root, window.ShuttleApp.getNavToken(), true);
+      });
+    });
+
+    document.getElementById('exc-search').addEventListener('input', function () {
+      const q = this.value.toLowerCase();
+      root.querySelectorAll('.exc-card-item').forEach(function (card) {
+        card.style.display = card.textContent.toLowerCase().indexOf(q) !== -1 ? '' : 'none';
+      });
+    });
+
+    root.querySelectorAll('[data-exc-del]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-exc-del');
+        window.ShuttleApp.confirmDialog('Hapus Data?', 'Catatan izin/batal jemput ini akan dihapus.', 'Hapus', 'danger').then(function (ok) {
+          if (!ok) return;
+          const curToken = window.ShuttleApp.getNavToken();
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menghapus Data',
+            task: function () { return window.ShuttleApp.api('apiDeleteException', id, mockRole); },
+            successTitle: 'Data Dihapus',
+            autoCloseMs: 1800
+          }).then(function () {
+            window.ShuttleApp.cache.invalidate('exceptions');
+            window.ShuttleApp.cache.invalidate('monitor');
+            window.ShuttleApp.cache.invalidate('reports');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'exceptions') return;
+            return renderExceptionsPage(root, curToken, true);
+          }).catch(function () {});
+        });
+      });
+    });
+  }
+
+  function renderExceptionsPage(root, navToken, forceRefresh) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'exceptions') return Promise.resolve();
+
+    const esc = window.ShuttleApp.esc;
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const cacheKey = 'exceptions:' + mockRole;
+    const cached = !forceRefresh ? window.ShuttleApp.cache.get(cacheKey, 180000) : null;
+
+    if (cached) {
+      window.ShuttleApp.state.exceptionsList = cached;
+      window.ShuttleApp.state.hasLoadedExceptions = true;
+      paintExceptionsShell(root, cached);
+      return Promise.resolve();
+    }
+
+    if (forceRefresh) {
+      window.ShuttleApp.showPageLoader('Memuat Daftar Izin…', 'Menarik data izin & batal jemput terbaru');
+    }
+
+    return window.ShuttleApp.api('apiListExceptions', {}, mockRole).then(function (list) {
+      const cleanList = list || [];
+      window.ShuttleApp.state.exceptionsList = cleanList;
+      window.ShuttleApp.state.hasLoadedExceptions = true;
+      window.ShuttleApp.cache.set(cacheKey, cleanList);
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'exceptions') return;
+      paintExceptionsShell(root, cleanList);
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'success', title: 'Daftar Izin Diperbarui', autoCloseMs: 1800 });
+      }
+    }).catch(function (e) {
+      if (forceRefresh) window.ShuttleApp.hidePageLoader();
+      if (!window.ShuttleApp.isNavActive(token) || window.ShuttleApp.state.currentTab !== 'exceptions') return;
+      root.innerHTML = '<section class="card"><div class="banner banner-danger">' + esc(e.message) + '</div></section>';
+      if (forceRefresh) {
+        window.ShuttleApp.showModalToast({ state: 'danger', title: 'Gagal Memuat Izin', desc: e.message, autoCloseMs: 2800 });
+      }
+    });
+  }
+
+  window.ShuttleMonitor = {
+    renderCommandCenter: renderCommandCenter,
+    renderExceptionsPage: renderExceptionsPage
+  };
+})();
+</script>

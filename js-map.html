@@ -1,0 +1,253 @@
+<script>
+(function () {
+  'use strict';
+
+  const SCHOOL_POLYGON = [
+    [-5.043559, 119.570932], [-5.043574, 119.571046], [-5.043666, 119.571151], [-5.043764, 119.571155],
+    [-5.043810, 119.571239], [-5.043748, 119.571344], [-5.043780, 119.571483], [-5.043532, 119.571677],
+    [-5.043473, 119.571827], [-5.043580, 119.572106], [-5.043665, 119.572264], [-5.043831, 119.572240],
+    [-5.043942, 119.572235], [-5.043975, 119.572355], [-5.044002, 119.572449], [-5.044061, 119.572476],
+    [-5.044248, 119.572421], [-5.044607, 119.572315], [-5.045434, 119.572019], [-5.046034, 119.571812],
+    [-5.045840, 119.571148], [-5.045544, 119.571091], [-5.045368, 119.570871], [-5.045279, 119.570828],
+    [-5.045050, 119.570892], [-5.045055, 119.571002], [-5.044959, 119.571005], [-5.044865, 119.570933],
+    [-5.044678, 119.570884], [-5.044569, 119.570931], [-5.044487, 119.571044], [-5.044348, 119.570940],
+    [-5.044337, 119.570868], [-5.044237, 119.570735], [-5.044192, 119.570638], [-5.044087, 119.570695],
+    [-5.044035, 119.570671], [-5.043653, 119.570849]
+  ];
+
+  const instances = {};
+  const markerIndex = {};
+  let activeFullscreen = null;
+
+  function pickFleetColorClass(m) {
+    if (typeof m.fleetIndex === 'number') {
+      return 'fleet-c' + (Math.abs(m.fleetIndex) % 4);
+    }
+    const str = String(m.fleetCode || m.key || m.label || '');
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) hash = (hash * 31 + str.charCodeAt(i)) | 0;
+    return 'fleet-c' + (Math.abs(hash) % 4);
+  }
+
+  function buildBusCharacterPinHtml(m) {
+    const esc = window.ShuttleApp.esc;
+    const isMoving = Boolean(m.isMoving);
+    const colorCls = pickFleetColorClass(m);
+    const codeText = esc(m.fleetCode || m.label || 'BUS');
+
+    const movingAccents = isMoving
+      ? '<g class="bus-speed-line" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+          '<line x1="1" y1="15" x2="7" y2="15"/>' +
+          '<line x1="2" y1="20" x2="8" y2="20"/>' +
+          '<line x1="0" y1="25" x2="6" y2="25"/>' +
+        '</g>' +
+        '<polygon points="44,21 53,17 53,27 44,25" fill="var(--bg-warning-default)" opacity="0.38"/>'
+      : '<ellipse cx="26" cy="34" rx="14" ry="2.4" fill="currentColor" opacity="0.24"/>';
+
+    const faceEyes = isMoving
+      ? '<circle cx="31.5" cy="17.5" r="1.3" fill="var(--text-primary)"/>' +
+        '<circle cx="37.5" cy="17.5" r="1.3" fill="var(--text-primary)"/>' +
+        '<path d="M32.5 20.8 Q34.5 22.8 36.5 20.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" stroke-linecap="round"/>'
+      : '<path d="M30 18 Q31.5 19.2 33 18" fill="none" stroke="var(--text-primary)" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<path d="M36 18 Q37.5 19.2 39 18" fill="none" stroke="var(--text-primary)" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="33" y1="21.2" x2="36" y2="21.2" stroke="var(--text-primary)" stroke-width="1.2" stroke-linecap="round"/>';
+
+    const wheelGroup = function (cx, cy) {
+      return '<g class="' + (isMoving ? 'bus-wheel-spin' : '') + '">' +
+        '<circle cx="' + cx + '" cy="' + cy + '" r="4.2" fill="var(--text-primary)"/>' +
+        '<circle cx="' + cx + '" cy="' + cy + '" r="1.8" fill="var(--surface-default)"/>' +
+        '<line x1="' + (cx - 1.5) + '" y1="' + cy + '" x2="' + (cx + 1.5) + '" y2="' + cy + '" stroke="currentColor" stroke-width="1"/>' +
+      '</g>';
+    };
+
+    const svg = '<svg class="bus-character-svg" viewBox="0 0 54 40" aria-hidden="true">' +
+      movingAccents +
+      '<rect x="19" y="5" width="9" height="3.2" rx="1.6" fill="var(--bg-warning-default)"/>' +
+      '<path d="M10 14 Q10 8 16 8 H35 Q41 8 43.5 15 L45 21 V28 Q45 31 42 31 H12 Q9 31 9 28 V16 Q9 14 10 14 Z" fill="currentColor" stroke="var(--surface-default)" stroke-width="1.6"/>' +
+      '<rect x="12.5" y="13" width="12.5" height="9" rx="2.2" fill="var(--surface-default)" opacity="0.92"/>' +
+      '<path d="M27.5 13 H38 Q40.5 13 41.5 16.5 L42.2 22 H27.5 Z" fill="var(--surface-default)" opacity="0.96"/>' +
+      faceEyes +
+      '<circle cx="43.5" cy="25.2" r="1.5" fill="var(--bg-warning-default)"/>' +
+      wheelGroup(17, 31) +
+      wheelGroup(36, 31) +
+    '</svg>';
+
+    return '<div class="bus-pin-shell ' + colorCls + ' ' + (isMoving ? 'is-moving' : 'is-parked') + '">' +
+      (isMoving ? '<span class="bus-pin-pulse" aria-hidden="true"></span>' : '') +
+      svg +
+      '<span class="bus-pin-badge">' + (isMoving ? '● ' : '') + codeText + '</span>' +
+    '</div>';
+  }
+
+  function exitFullscreen() {
+    if (!activeFullscreen) return;
+    const info = activeFullscreen;
+    activeFullscreen = null;
+    if (info.stageEl) info.stageEl.classList.remove('is-fullscreen');
+    document.body.style.overflow = '';
+    if (typeof info.onChange === 'function') info.onChange(false);
+    setTimeout(function () { invalidateSize(info.mapId); }, 80);
+  }
+
+  function setFullscreenState(stageEl, mapId, isFs, onChange) {
+    if (!stageEl) return;
+    if (isFs) {
+      if (activeFullscreen && activeFullscreen.stageEl !== stageEl) {
+        exitFullscreen();
+      }
+      stageEl.classList.add('is-fullscreen');
+      document.body.style.overflow = 'hidden';
+      activeFullscreen = { stageEl: stageEl, mapId: mapId, onChange: onChange };
+      if (typeof onChange === 'function') onChange(true);
+      setTimeout(function () { invalidateSize(mapId); }, 100);
+    } else {
+      exitFullscreen();
+    }
+  }
+
+  function invalidateSize(containerId) {
+    const map = instances[containerId];
+    if (map) {
+      try { map.invalidateSize(true); } catch (ignore) {}
+    }
+  }
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && activeFullscreen) {
+      exitFullscreen();
+    }
+  });
+
+  function destroyAll() {
+    exitFullscreen();
+    Object.keys(instances).forEach(function (id) {
+      try { instances[id].remove(); } catch (ignore) {}
+      delete instances[id];
+      delete markerIndex[id];
+    });
+  }
+
+  function makePinIcon(m) {
+    const kind = m.kind || 'bus';
+    if (kind === 'bus') {
+      return L.divIcon({
+        className: 'shuttle-bus-pin',
+        iconSize: [72, 56],
+        iconAnchor: [36, 32],
+        html: '<div class="marker-ping-target">' + buildBusCharacterPinHtml(m) + '</div>'
+      });
+    }
+    const cls = kind === 'school' ? 'badge-success' : 'badge-warning';
+    const iconId = kind === 'school' ? 'i-school' : 'i-user';
+    return L.divIcon({
+      className: 'shuttle-bus-pin',
+      iconSize: [110, 30],
+      iconAnchor: [55, 15],
+      html: '<div class="marker-ping-target badge ' + cls + '" style="box-shadow:var(--shadow-md);transition:transform 0.2s ease;">' +
+        '<svg class="icon-sm" aria-hidden="true"><use href="#' + iconId + '"></use></svg>' +
+        '<span>' + window.ShuttleApp.esc(m.label || '') + '</span></div>'
+    });
+  }
+
+  function focusAndBlinkMarker(containerId, markerKey) {
+    const map = instances[containerId];
+    const reg = markerIndex[containerId];
+    if (!map || !reg || !reg[markerKey]) return;
+    const marker = reg[markerKey];
+    map.setView(marker.getLatLng(), Math.max(map.getZoom(), 15), { animate: true });
+    marker.openPopup();
+    const el = marker.getElement();
+    const target = el && el.querySelector('.marker-ping-target');
+    if (target) {
+      let step = 0;
+      const timer = setInterval(function () {
+        target.style.transform = target.style.transform === 'scale(1.25)' ? 'scale(1)' : 'scale(1.25)';
+        step++;
+        if (step >= 8) {
+          clearInterval(timer);
+          target.style.transform = 'scale(1)';
+        }
+      }, 220);
+    }
+  }
+
+  function renderMap(containerId, opts) {
+    const el = document.getElementById(containerId);
+    if (!el) return null;
+
+    if (instances[containerId]) {
+      try { instances[containerId].remove(); } catch (ignore) {}
+      delete instances[containerId];
+      delete markerIndex[containerId];
+    }
+
+    const school = (opts && opts.schoolCoords) || { lat: -5.0445, lng: 119.571671 };
+    const markers = (opts && opts.markers) || [];
+    markerIndex[containerId] = {};
+
+    if (typeof L === 'undefined') {
+      const listHtml = markers.map(function (m) {
+        return '<div class="row-between text-body-xs" style="padding:var(--spacing-2xs) 0;">' +
+          '<strong>' + window.ShuttleApp.esc(m.label) + (m.isMoving ? ' (Bergerak)' : ' (Siaga)') + '</strong>' +
+          '<span class="mono">' + Number(m.lat).toFixed(5) + ', ' + Number(m.lng).toFixed(5) + '</span></div>';
+      }).join('');
+      el.innerHTML = '<div style="padding:var(--spacing-md);height:100%;overflow:auto;">' +
+        '<div class="banner banner-info" style="margin-bottom:var(--spacing-sm);">' +
+        '<strong>Mode Peta Ringkas (Tile Luring)</strong>' +
+        '<span class="text-caption">Koordinat tetap aktif tercatat</span></div>' +
+        '<div class="text-caption muted" style="margin-bottom:var(--spacing-xs);">Sekolah: ' +
+        Number(school.lat).toFixed(5) + ', ' + Number(school.lng).toFixed(5) + '</div>' +
+        (listHtml || '<p class="text-body-xs muted">Belum ada koordinat armada aktif.</p>') +
+        '</div>';
+      return null;
+    }
+
+    el.innerHTML = '';
+    const map = L.map(el, { zoomControl: true }).setView([school.lat, school.lng], 14);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    const boundsPoints = [[school.lat, school.lng]];
+    if (SCHOOL_POLYGON.length >= 3) {
+      L.polygon(SCHOOL_POLYGON, { color: '#2ca444', fillColor: '#2ca444', fillOpacity: 0.15, weight: 2 }).addTo(map);
+    }
+
+    L.marker([school.lat, school.lng], { icon: makePinIcon({ kind: 'school', label: 'SADIQ' }) })
+      .bindPopup('<strong>Sekolah Alam Darul Istiqamah (SADIQ)</strong>')
+      .addTo(map);
+
+    markers.forEach(function (m) {
+      if (m.lat === null || m.lat === undefined || isNaN(Number(m.lat))) return;
+      if (m.lng === null || m.lng === undefined || isNaN(Number(m.lng))) return;
+      const lat = Number(m.lat);
+      const lng = Number(m.lng);
+      boundsPoints.push([lat, lng]);
+      const mk = L.marker([lat, lng], { icon: makePinIcon(m) })
+        .bindPopup(m.popupHtml || ('<strong>' + window.ShuttleApp.esc(m.label) + '</strong>'))
+        .addTo(map);
+      if (m.key) markerIndex[containerId][m.key] = mk;
+    });
+
+    if (boundsPoints.length > 1) {
+      map.fitBounds(boundsPoints, { padding: [36, 36], maxZoom: 15 });
+    }
+    setTimeout(function () {
+      try { map.invalidateSize(); } catch (ignore) {}
+    }, 150);
+
+    instances[containerId] = map;
+    return map;
+  }
+
+  window.ShuttleMap = {
+    renderMap: renderMap,
+    focusAndBlinkMarker: focusAndBlinkMarker,
+    invalidateSize: invalidateSize,
+    setFullscreenState: setFullscreenState,
+    exitFullscreen: exitFullscreen,
+    destroyAll: destroyAll
+  };
+})();
+</script>

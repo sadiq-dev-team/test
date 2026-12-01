@@ -1,0 +1,261 @@
+<script>
+(function () {
+  'use strict';
+
+  function isRealAdmin() {
+    const u = window.ShuttleApp.state.user;
+    return Boolean(u && u.role === 'ADMIN' && u.isAdmin === true);
+  }
+
+  function isQrEnabled() {
+    return window.ShuttleApp.toBool(window.ShuttleApp.state.settings.ENABLE_QR_VERIFICATION);
+  }
+
+  function isPhotoEnabled() {
+    return window.ShuttleApp.toBool(window.ShuttleApp.state.settings.ENABLE_PHOTO_UPLOAD);
+  }
+
+  function canUseQr() {
+    return isQrEnabled() || isRealAdmin();
+  }
+
+  function canUsePhoto() {
+    return isPhotoEnabled() || isRealAdmin();
+  }
+
+  function openQrScannerDialog(tripId, targetStatus, onVerified) {
+    let html5Scanner = null;
+
+    const stopScanner = function () {
+      if (html5Scanner) {
+        try {
+          html5Scanner.stop().catch(function () {});
+        } catch (ignore) {}
+        html5Scanner = null;
+      }
+    };
+
+    const submitToken = function (rawText) {
+      const clean = String(rawText || '').trim();
+      if (!clean) {
+        window.ShuttleApp.setDialogError('Masukkan kode QR atau NIS siswa terlebih dahulu.');
+        return;
+      }
+      stopScanner();
+      window.ShuttleApp.closeDialog();
+      const mockRole = window.ShuttleApp.state.mockRole || '';
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Memverifikasi QR',
+        task: function () { return window.ShuttleApp.api('apiVerifyStudentQr', tripId, clean, targetStatus || 'NAIK', mockRole); },
+        successTitle: 'QR Terverifikasi',
+        successDesc: function (res) { return res.namaSiswa; },
+        autoCloseMs: 2000
+      }).then(function (res) {
+        window.ShuttleApp.cache.invalidate('monitor');
+        window.ShuttleApp.cache.invalidate('reports');
+        if (onVerified) onVerified(res);
+      }).catch(function () {});
+    };
+
+    window.ShuttleApp.showDialog({
+      title: 'Scan QR Siswa' + (!isQrEnabled() ? ' (Uji Admin)' : ''),
+      html: '<div class="col-gap">' +
+        (!isQrEnabled() ? '<div class="banner banner-info text-caption">Flag <code>ENABLE_QR_VERIFICATION</code> nonaktif. Hanya tampil untuk Admin.</div>' : '') +
+        '<div id="qr-reader-box" style="width:100%;min-height:200px;border:1px solid var(--border-default);border-radius:var(--radius-md);overflow:hidden;background:var(--bg-muted);display:flex;align-items:center;justify-content:center;">' +
+          '<span class="text-caption muted">Menyiapkan kamera…</span>' +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="qr-manual-input">Input Token / NIS Manual</label>' +
+          '<div class="row-gap">' +
+            '<input class="input mono" id="qr-manual-input" placeholder="SDQ-240101-A1 atau 240101" style="flex:1;">' +
+            '<button type="button" class="btn btn-primary btn-sm" id="btn-qr-manual-submit">Verifikasi</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>',
+      actions: [
+        { label: 'Tutup', className: 'btn-secondary', onClick: function () { stopScanner(); window.ShuttleApp.closeDialog(); } }
+      ],
+      onMount: function (body, dlg) {
+        dlg.addEventListener('close', stopScanner, { once: true });
+        body.querySelector('#btn-qr-manual-submit').addEventListener('click', function () {
+          submitToken(body.querySelector('#qr-manual-input').value);
+        });
+
+        const box = body.querySelector('#qr-reader-box');
+        if (typeof Html5Qrcode !== 'undefined') {
+          try {
+            html5Scanner = new Html5Qrcode('qr-reader-box');
+            html5Scanner.start(
+              { facingMode: 'environment' },
+              { fps: 10, qrbox: { width: 190, height: 190 } },
+              function (decodedText) { submitToken(decodedText); },
+              function () {}
+            ).catch(function () {
+              box.innerHTML = '<div style="padding:var(--spacing-md);text-align:center;" class="text-body-xs muted">Kamera tidak tersedia. Gunakan input manual di bawah.</div>';
+            });
+          } catch (e) {
+            box.innerHTML = '<div style="padding:var(--spacing-md);text-align:center;" class="text-body-xs muted">Pemindai kamera tidak aktif. Gunakan input manual.</div>';
+          }
+        } else {
+          box.innerHTML = '<div style="padding:var(--spacing-md);text-align:center;" class="text-body-xs muted">Library pemindai luring. Gunakan input manual.</div>';
+        }
+      }
+    });
+  }
+
+  function compressImageToJpeg(file, maxSide) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function (e) {
+        const img = new Image();
+        img.onload = function () {
+          let w = img.width;
+          let h = img.height;
+          const cap = maxSide || 1024;
+          if (w > cap || h > cap) {
+            if (w >= h) { h = Math.round((h * cap) / w); w = cap; }
+            else { w = Math.round((w * cap) / h); h = cap; }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', 0.78));
+        };
+        img.onerror = function () { reject(new Error('Berkas gambar tidak valid.')); };
+        img.src = e.target.result;
+      };
+      reader.onerror = function () { reject(new Error('Gagal membaca berkas foto.')); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function openPhotoUploadDialog(tripId, student, targetStatus, onUploaded) {
+    const esc = window.ShuttleApp.esc;
+    let compressedDataUrl = '';
+
+    window.ShuttleApp.showDialog({
+      title: 'Foto Bukti' + (!isPhotoEnabled() ? ' (Uji Admin)' : ''),
+      html: '<div class="col-gap">' +
+        '<p class="text-body-xs" style="margin:0;">Siswa: <strong>' + esc(student.namaSiswa) + '</strong> (' + esc(student.nis) + ')</p>' +
+        '<label class="btn btn-secondary btn-sm" for="foto-file-input" style="cursor:pointer;">' +
+          '<svg class="icon-sm" aria-hidden="true"><use href="#i-camera"></use></svg>' +
+          '<span>Ambil / Pilih Foto</span>' +
+        '</label>' +
+        '<input type="file" id="foto-file-input" class="s-file-input" accept="image/*" capture="environment">' +
+        '<div id="foto-preview-box" style="min-height:130px;border:1px dashed var(--border-strong);border-radius:var(--radius-lg);display:flex;align-items:center;justify-content:center;padding:var(--spacing-sm);background:var(--bg-subtle);">' +
+          '<span class="text-caption muted">Belum ada foto dipilih</span>' +
+        '</div>' +
+      '</div>',
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Unggah & Simpan',
+          className: 'btn-primary',
+          onClick: function () {
+            if (!compressedDataUrl) {
+              window.ShuttleApp.setDialogError('Ambil atau pilih foto bukti terlebih dahulu.');
+              return;
+            }
+            window.ShuttleApp.closeDialog();
+            const mockRole = window.ShuttleApp.state.mockRole || '';
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Mengunggah Foto',
+              loadingDesc: 'Menyimpan bukti ke Google Drive…',
+              task: function () {
+                return window.ShuttleApp.api('apiUploadVerificationPhoto', {
+                  idTrip: tripId,
+                  nis: student.nis,
+                  statusSiswa: targetStatus || 'TURUN',
+                  base64Data: compressedDataUrl
+                }, mockRole);
+              },
+              successTitle: 'Foto Tersimpan',
+              successDesc: function (res) { return 'Folder: ' + res.folderName; },
+              autoCloseMs: 2000
+            }).then(function (res) {
+              window.ShuttleApp.cache.invalidate('monitor');
+              window.ShuttleApp.cache.invalidate('reports');
+              if (onUploaded) onUploaded(res);
+            }).catch(function () {});
+          }
+        }
+      ],
+      onMount: function (body) {
+        const input = body.querySelector('#foto-file-input');
+        const preview = body.querySelector('#foto-preview-box');
+        input.addEventListener('change', function () {
+          const f = input.files && input.files[0];
+          if (!f) return;
+          window.ShuttleApp.setDialogError('');
+          preview.innerHTML = '<span class="text-caption muted">Mengompresi gambar…</span>';
+          compressImageToJpeg(f, 1024).then(function (dataUrl) {
+            compressedDataUrl = dataUrl;
+            preview.innerHTML = '<img src="' + dataUrl + '" alt="Pratinjau foto bukti" style="max-width:100%;max-height:220px;border-radius:var(--radius-md);">';
+          }).catch(function (err) {
+            preview.innerHTML = '<span class="text-caption" style="color:var(--text-danger);">' + esc(err.message) + '</span>';
+          });
+        });
+      }
+    });
+  }
+
+  function openBatchQrCardsDialog(nisList) {
+    const esc = window.ShuttleApp.esc;
+    window.ShuttleApp.runWithFeedback({
+      loadingTitle: 'Membuat Kartu QR',
+      loadingDesc: 'Menyimpan SVG ke folder Drive QR…',
+      task: function () { return window.ShuttleApp.api('apiGenerateBatchQr', nisList || []); },
+      silentSuccess: true
+    }).then(function (res) {
+      const cardsHtml = (res.items || []).map(function (it) {
+        return '<article class="qr-card">' +
+          '<div class="row-gap"><img src="' + esc(window.ShuttleApp.SCHOOL_LOGO_URL) + '" alt="Logo SADIQ" style="width:18px;height:18px;object-fit:contain;" onerror="this.style.display=\'none\';"><span class="text-overline muted">' + esc(window.ShuttleApp.state.schoolName) + '</span></div>' +
+          '<div class="qr-frame">' + (it.qrSvg || ('<img src="' + esc(it.qrDataUri) + '" alt="QR ' + esc(it.nis) + '">')) + '</div>' +
+          '<strong class="text-title-sm">' + esc(it.namaSiswa) + '</strong>' +
+          '<span class="text-caption muted">NIS: ' + esc(it.nis) + ' · ' + esc(it.kelas) + '</span>' +
+          '<span class="badge badge-brand badge-xs mono">' + esc(it.qrToken) + '</span>' +
+        '</article>';
+      }).join('');
+
+      window.ShuttleApp.showDialog({
+        title: 'Kartu QR Siswa (' + (res.items ? res.items.length : 0) + ')',
+        html: '<div class="col-gap">' +
+          (!res.folderConfigured ? '<div class="banner banner-warning text-caption">Folder Drive QR belum diset. Kartu tetap siap dicetak.</div>' : '<div class="banner banner-success text-caption">File QR tersimpan di folder Drive QR.</div>') +
+          '<div class="qr-grid" style="max-height:56vh;overflow:auto;">' + cardsHtml + '</div>' +
+        '</div>',
+        actions: [
+          { label: 'Tutup', className: 'btn-secondary' },
+          {
+            label: 'Cetak Kartu QR',
+            className: 'btn-primary',
+            onClick: function () {
+              const win = window.open('', '_blank', 'width=900,height=700');
+              if (!win) { window.print(); return; }
+              win.document.write('<!DOCTYPE html><html lang="id"><head><title>Kartu QR Siswa</title><style>body{font-family:Inter,sans-serif;padding:16px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{border:1px solid #d1d5db;border-radius:10px;padding:12px;text-align:center;break-inside:avoid}.card svg{width:128px;height:128px;margin:8px auto;display:block}</style></head><body><div class="grid">' +
+                (res.items || []).map(function (it) {
+                  return '<div class="card"><div style="font-size:11px;font-weight:600">' + esc(window.ShuttleApp.state.schoolName) + '</div>' +
+                    (it.qrSvg || '') + '<div style="font-weight:700;font-size:13px">' + esc(it.namaSiswa) + '</div><div style="font-size:12px;color:#4b5563">NIS ' + esc(it.nis) + ' · ' + esc(it.kelas) + '</div></div>';
+                }).join('') + '</div><' + '/body><' + '/html>');
+              win.document.close();
+              win.focus();
+              win.print();
+            }
+          }
+        ]
+      });
+    }).catch(function () {});
+  }
+
+  window.ShuttleVerify = {
+    isRealAdmin: isRealAdmin,
+    isQrEnabled: isQrEnabled,
+    isPhotoEnabled: isPhotoEnabled,
+    canUseQr: canUseQr,
+    canUsePhoto: canUsePhoto,
+    openQrScannerDialog: openQrScannerDialog,
+    openPhotoUploadDialog: openPhotoUploadDialog,
+    openBatchQrCardsDialog: openBatchQrCardsDialog
+  };
+})();
+</script>

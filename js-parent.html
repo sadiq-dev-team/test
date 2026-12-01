@@ -1,0 +1,412 @@
+<script>
+(function () {
+  'use strict';
+
+  const PARENT_STORAGE_KEY = 'shuttle_parent_children_v1';
+  let pollTimer = null;
+  let activeChildIndex = 0;
+  let mobileParentPane = 'status';
+  let isParentFullscreen = false;
+
+  function loadSavedChildren() {
+    try {
+      const raw = localStorage.getItem(PARENT_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveChildren(list) {
+    try {
+      localStorage.setItem(PARENT_STORAGE_KEY, JSON.stringify(list || []));
+    } catch (ignore) {}
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function startPolling(root) {
+    stopPolling();
+    pollTimer = setInterval(function () {
+      if (window.ShuttleApp.state.portalMode !== 'ORTU') {
+        stopPolling();
+        return;
+      }
+      const saved = loadSavedChildren();
+      if (saved.length) refreshChildrenStatus(root, saved, true, window.ShuttleApp.getNavToken());
+    }, 30000);
+  }
+
+  function renderLoginScreen(root, allowCancel) {
+    isParentFullscreen = false;
+    if (window.ShuttleMap) window.ShuttleMap.exitFullscreen();
+    stopPolling();
+    root.innerHTML = '<section class="card center-box col-gap">' +
+      '<div>' +
+        '<h1 class="text-title-lg" style="margin:0;">Portal Pantau Orang Tua</h1>' +
+        '<p class="text-body-xs muted" style="margin:var(--spacing-2xs) 0 0 0;">Masukkan NIS dan Kode Unik siswa untuk memantau posisi armada.</p>' +
+      '</div>' +
+      '<div class="banner banner-danger text-body-xs" id="ortu-login-error" hidden></div>' +
+      '<div class="field"><label class="field-label" for="ortu-nis">Nomor Induk Siswa (NIS)</label>' +
+        '<input class="input mono" id="ortu-nis" placeholder="Contoh: 240101" autocomplete="off"></div>' +
+      '<div class="field"><label class="field-label" for="ortu-kode">Kode Unik Siswa</label>' +
+        '<input class="input mono" id="ortu-kode" placeholder="Contoh: 4821" autocomplete="off"></div>' +
+      '<div class="row-gap">' +
+        '<button type="button" class="btn btn-primary btn-block" id="btn-ortu-login">Pantau Sekarang</button>' +
+        (allowCancel ? '<button type="button" class="btn btn-secondary btn-block" id="btn-ortu-cancel">Kembali</button>' : '') +
+      '</div>' +
+    '</section>';
+
+    if (allowCancel) {
+      document.getElementById('btn-ortu-cancel').addEventListener('click', function () {
+        render(root, window.ShuttleApp.getNavToken());
+      });
+    }
+
+    document.getElementById('btn-ortu-login').addEventListener('click', function () {
+      const errBox = document.getElementById('ortu-login-error');
+      const nis = document.getElementById('ortu-nis').value.trim();
+      const kode = document.getElementById('ortu-kode').value.trim().toUpperCase();
+      if (!nis || !kode) {
+        if (errBox) {
+          errBox.textContent = 'NIS dan Kode Unik wajib diisi.';
+          errBox.hidden = false;
+        }
+        return;
+      }
+      if (errBox) errBox.hidden = true;
+      const curToken = window.ShuttleApp.getNavToken();
+      window.ShuttleApp.runWithFeedback({
+        loadingTitle: 'Memeriksa Data Anak',
+        loadingDesc: 'Memverifikasi NIS dan Kode Unik…',
+        task: function () { return window.ShuttleApp.api('apiParentLogin', nis, kode); },
+        successTitle: 'Berhasil Terhubung',
+        autoCloseMs: 2000
+      }).then(function (data) {
+        if (window.ShuttleApp.state.portalMode !== 'ORTU' || !window.ShuttleApp.isNavActive(curToken)) return;
+        window.ShuttleApp.cache.resetAll('PARENT_AUTH');
+        const list = loadSavedChildren();
+        const existsIdx = list.findIndex(function (c) { return c.nis === nis; });
+        if (existsIdx === -1) list.push({ nis: nis, kodeUnik: kode });
+        else list[existsIdx].kodeUnik = kode;
+        saveChildren(list);
+        activeChildIndex = list.findIndex(function (c) { return c.nis === nis; });
+        window.ShuttleApp.state.parentData = data;
+        refreshChildrenStatus(root, list, true, curToken);
+      }).catch(function () {});
+    });
+  }
+
+  function refreshChildrenStatus(root, savedList, silent, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    const cacheKey = 'parent:' + JSON.stringify(savedList);
+    if (silent) {
+      const cached = window.ShuttleApp.cache.get(cacheKey, 25000);
+      if (cached) {
+        if (window.ShuttleApp.state.portalMode !== 'ORTU' || !window.ShuttleApp.isNavActive(token)) return Promise.resolve();
+        window.ShuttleApp.state.parentData = cached;
+        renderDashboard(root, cached, savedList);
+        startPolling(root);
+        return Promise.resolve();
+      }
+    } else {
+      window.ShuttleApp.showPageLoader('Memperbarui Posisi', 'Mengambil status perjalanan terbaru…');
+    }
+    return window.ShuttleApp.api('apiParentGetStatus', savedList).then(function (data) {
+      if (window.ShuttleApp.state.portalMode !== 'ORTU' || !window.ShuttleApp.isNavActive(token)) {
+        if (!silent) window.ShuttleApp.hidePageLoader();
+        return;
+      }
+      window.ShuttleApp.cache.set(cacheKey, data);
+      window.ShuttleApp.state.parentData = data;
+      renderDashboard(root, data, savedList);
+      startPolling(root);
+      if (!silent) {
+        window.ShuttleApp.hidePageLoader();
+        window.ShuttleApp.showModalToast({ state: 'success', title: 'Status Diperbarui', autoCloseMs: 2000 });
+      }
+    }).catch(function (e) {
+      if (!silent) window.ShuttleApp.hidePageLoader();
+      if (window.ShuttleApp.state.portalMode !== 'ORTU' || !window.ShuttleApp.isNavActive(token)) return;
+      if (!silent) {
+        window.ShuttleApp.showModalToast({ state: 'danger', title: 'Gagal Memuat', desc: e.message, autoCloseMs: 3200 });
+      }
+    });
+  }
+
+  function renderDashboard(root, data, savedList) {
+    const esc = window.ShuttleApp.esc;
+    const children = (data && data.children) || [];
+    if (!children.length) {
+      renderLoginScreen(root, false);
+      return;
+    }
+    if (activeChildIndex >= children.length) activeChildIndex = 0;
+    const child = children[activeChildIndex];
+    const st = child.student;
+    const trip = child.activeTrip;
+    const log = child.studentLog;
+    const armada = child.armada;
+    const gps = child.liveGps;
+    const isMoving = Boolean(trip && trip.statusTrip !== 'SELESAI');
+
+    const childSwitcherHtml = children.map(function (c, idx) {
+      const sel = idx === activeChildIndex;
+      return '<button type="button" class="tab-btn" data-child-idx="' + idx + '" aria-selected="' + sel + '">' +
+        esc(c.student.namaSiswa) +
+      '</button>';
+    }).join('');
+
+    let statusBadgeText = log ? log.statusSiswa.replace('_', ' ') : (trip ? trip.statusTrip : 'SIAGA');
+    let statusVariant = 'badge-neutral';
+    let statusDesc = 'Belum ada sesi aktif hari ini.';
+
+    if (child.exceptionsToday && child.exceptionsToday.length) {
+      const ex = child.exceptionsToday[0];
+      statusVariant = 'badge-warning';
+      statusDesc = ex.alasan + ' (' + ex.sesi + ')' + (ex.catatan ? ' · ' + ex.catatan : '');
+    } else if (log) {
+      if (log.statusSiswa === 'NAIK') {
+        statusVariant = 'badge-brand';
+        statusDesc = 'Naik pukul ' + (log.waktuNaik ? log.waktuNaik.slice(0, 5) : '-') + ' — Dalam perjalanan.';
+      } else if (log.statusSiswa === 'TURUN') {
+        statusVariant = 'badge-success';
+        statusDesc = 'Tiba / turun pukul ' + (log.waktuTurun ? log.waktuTurun.slice(0, 5) : '-') + '.';
+      } else if (log.statusSiswa === 'BATAL_JEMPUT') {
+        statusVariant = 'badge-warning';
+        statusDesc = 'Tercatat batal jemput / izin hari ini.';
+      } else {
+        statusVariant = 'badge-info';
+        statusDesc = 'Menuju titik jemput (' + (trip && trip.checkpoint ? trip.checkpoint : 'Menunggu') + ').';
+      }
+    }
+
+    const buildStudentInfoHtml = function () {
+      return '<div class="toolbar-row">' +
+          '<div>' +
+            '<div class="text-title-md">' + esc(st.namaSiswa) + '</div>' +
+            '<span class="text-caption muted">' + esc(st.kelas) + ' · NIS ' + esc(st.nis) + '</span>' +
+          '</div>' +
+          '<span class="badge ' + statusVariant + '">' + esc(statusBadgeText) + '</span>' +
+        '</div>' +
+        '<div class="banner banner-info text-body-xs"><span>' + esc(statusDesc) + '</span></div>' +
+        '<div class="compact-list text-body-xs">' +
+          '<div class="compact-row"><span class="muted">Armada</span><strong>' + esc(armada ? (armada.namaMobil + ' · ' + armada.platNomor) : '-') + '</strong></div>' +
+          '<div class="compact-row"><span class="muted">Rute</span><strong>' + esc(armada ? armada.namaRute : '-') + '</strong></div>' +
+          '<div class="compact-row"><span class="muted">Driver</span><strong>' + esc(armada ? armada.driverNama : '-') + '</strong></div>' +
+          '<div class="compact-row"><span class="muted">Checkpoint</span><strong>' + esc((trip && trip.checkpoint) || (gps && gps.checkpoint) || '-') + '</strong></div>' +
+          '<div class="compact-row"><span class="muted">Naik / Turun</span><span class="mono">' + esc(log && log.waktuNaik ? log.waktuNaik.slice(0, 5) : '-') + ' / ' + esc(log && log.waktuTurun ? log.waktuTurun.slice(0, 5) : '-') + '</span></div>' +
+          '<div class="compact-row"><span class="muted">Update GPS</span><span class="mono">' + esc(gps && gps.lastUpdated ? gps.lastUpdated.slice(11, 16) + ' WITA' : '-') + '</span></div>' +
+        '</div>';
+    };
+
+    const isStatus = mobileParentPane === 'status';
+    const isMap = mobileParentPane === 'map';
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<div class="card toolbar-row">' +
+        '<div class="tabs-bar">' + childSwitcherHtml + '</div>' +
+        '<div class="row-gap">' +
+          '<button type="button" class="btn btn-secondary btn-compact" id="btn-ortu-add-child"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Anak</span></button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" id="btn-ortu-refresh">Segarkan</button>' +
+          '<button type="button" class="btn btn-ghost btn-compact" id="btn-ortu-logout">Keluar</button>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="mobile-subtabs" role="tablist" aria-label="Sub-tampilan Orang Tua">' +
+        '<button type="button" class="mobile-subtab-btn" data-ortu-pane="status" aria-selected="' + isStatus + '">Status Anak</button>' +
+        '<button type="button" class="mobile-subtab-btn" data-ortu-pane="map" aria-selected="' + isMap + '">Peta Armada</button>' +
+      '</div>' +
+
+      '<div class="monitor-grid">' +
+        '<section id="ortu-pane-map" class="card col-gap' + (isMap || isParentFullscreen ? '' : ' mobile-pane-hidden') + '">' +
+          '<div class="toolbar-row">' +
+            '<div class="row-gap">' +
+              '<h2 class="text-title-sm" style="margin:0;">Lokasi Mobil Anak</h2>' +
+              '<span class="badge badge-xs ' + (isMoving ? 'badge-brand' : 'badge-neutral') + '">' + (isMoving ? 'Bergerak' : 'Siaga') + '</span>' +
+            '</div>' +
+            '<button type="button" class="btn btn-secondary btn-compact" id="btn-parent-fs">' +
+              '<svg class="icon-sm" aria-hidden="true"><use href="#i-expand"></use></svg><span>Layar Penuh</span>' +
+            '</button>' +
+          '</div>' +
+
+          '<div class="map-stage" id="parent-map-stage">' +
+            '<div class="map-fs-topbar">' +
+              '<div class="map-fs-pill">' +
+                '<strong class="text-label-sm">' + esc(st.namaSiswa) + '</strong>' +
+                '<span class="badge badge-xs ' + statusVariant + '">' + esc(statusBadgeText) + '</span>' +
+              '</div>' +
+              '<div class="row-gap">' +
+                '<button type="button" class="btn btn-secondary btn-compact" id="btn-parent-fs-refresh"><svg class="icon-sm" aria-hidden="true"><use href="#i-sync"></use></svg><span>Segarkan</span></button>' +
+                '<button type="button" class="btn btn-secondary btn-compact" id="btn-parent-fs-exit"><svg class="icon-sm" aria-hidden="true"><use href="#i-compress"></use></svg><span>Keluar</span></button>' +
+              '</div>' +
+            '</div>' +
+
+            '<button type="button" class="btn btn-primary btn-sm map-fs-fab" id="btn-parent-fs-info">' +
+              '<svg class="icon-sm" aria-hidden="true"><use href="#i-user"></use></svg>' +
+              '<span>Info Siswa</span>' +
+            '</button>' +
+
+            '<div class="map-fs-drawer" id="parent-fs-drawer" hidden>' +
+              '<div class="toolbar-row">' +
+                '<strong class="text-title-sm">Kartu Informasi Siswa</strong>' +
+                '<button type="button" class="btn btn-ghost btn-compact" id="btn-parent-fs-drawer-close" aria-label="Tutup panel info"><svg class="icon-sm" aria-hidden="true"><use href="#i-close"></use></svg></button>' +
+              '</div>' +
+              (children.length > 1 ? '<div class="tabs-bar">' + childSwitcherHtml + '</div>' : '') +
+              buildStudentInfoHtml() +
+            '</div>' +
+
+            '<div class="map-box map-box-lg" id="parent-live-map"></div>' +
+          '</div>' +
+        '</section>' +
+
+        '<section id="ortu-pane-status" class="card col-gap' + (isStatus ? '' : ' mobile-pane-hidden') + '">' +
+          buildStudentInfoHtml() +
+        '</section>' +
+      '</div>' +
+    '</div>';
+
+    const paintParentMap = function () {
+      const markers = [];
+      if (gps && gps.lat && gps.lng) {
+        markers.push({
+          key: armada ? armada.idMobil : 'bus',
+          kind: 'bus',
+          label: armada ? armada.namaMobil : 'Mobil Shuttle',
+          fleetCode: armada ? armada.namaMobil : 'Shuttle',
+          fleetIndex: 0,
+          isMoving: isMoving,
+          lat: gps.lat,
+          lng: gps.lng,
+          popupHtml: '<strong>' + esc(armada ? armada.namaMobil : 'Armada') + '</strong><br>' + esc(gps.checkpoint || (isMoving ? 'Dalam Perjalanan' : 'Siaga'))
+        });
+      }
+      window.ShuttleMap.renderMap('parent-live-map', {
+        schoolCoords: child.schoolCoords || window.ShuttleApp.state.schoolCoords,
+        markers: markers
+      });
+    };
+
+    const stageEl = document.getElementById('parent-map-stage');
+    const drawerEl = document.getElementById('parent-fs-drawer');
+
+    if (window.innerWidth >= 768 || isMap || isParentFullscreen) {
+      paintParentMap();
+    }
+
+    if (isParentFullscreen && stageEl) {
+      window.ShuttleMap.setFullscreenState(stageEl, 'parent-live-map', true, function (active) {
+        isParentFullscreen = active;
+      });
+    }
+
+    document.getElementById('btn-parent-fs').addEventListener('click', function () {
+      if (!isMap && window.innerWidth < 768) {
+        mobileParentPane = 'map';
+        paintParentMap();
+      }
+      isParentFullscreen = true;
+      window.ShuttleMap.setFullscreenState(stageEl, 'parent-live-map', true, function (active) {
+        isParentFullscreen = active;
+      });
+    });
+
+    document.getElementById('btn-parent-fs-exit').addEventListener('click', function () {
+      isParentFullscreen = false;
+      if (drawerEl) drawerEl.hidden = true;
+      window.ShuttleMap.exitFullscreen();
+    });
+
+    document.getElementById('btn-parent-fs-refresh').addEventListener('click', function () {
+      refreshChildrenStatus(root, savedList, false, window.ShuttleApp.getNavToken());
+    });
+
+    document.getElementById('btn-parent-fs-info').addEventListener('click', function () {
+      if (drawerEl) drawerEl.hidden = !drawerEl.hidden;
+    });
+
+    document.getElementById('btn-parent-fs-drawer-close').addEventListener('click', function () {
+      if (drawerEl) drawerEl.hidden = true;
+    });
+
+    root.querySelectorAll('[data-ortu-pane]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nextPane = btn.getAttribute('data-ortu-pane');
+        mobileParentPane = nextPane;
+        root.querySelectorAll('[data-ortu-pane]').forEach(function (b) {
+          b.setAttribute('aria-selected', String(b.getAttribute('data-ortu-pane') === nextPane));
+        });
+        const pStatus = document.getElementById('ortu-pane-status');
+        const pMap = document.getElementById('ortu-pane-map');
+        if (pStatus) pStatus.classList.toggle('mobile-pane-hidden', nextPane !== 'status');
+        if (pMap) pMap.classList.toggle('mobile-pane-hidden', nextPane !== 'map');
+        if (nextPane === 'map') {
+          setTimeout(paintParentMap, 40);
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-child-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeChildIndex = Number(btn.getAttribute('data-child-idx'));
+        renderDashboard(root, data, savedList);
+      });
+    });
+
+    document.getElementById('btn-ortu-add-child').addEventListener('click', function () { renderLoginScreen(root, true); });
+    document.getElementById('btn-ortu-refresh').addEventListener('click', function () { refreshChildrenStatus(root, savedList, false, window.ShuttleApp.getNavToken()); });
+
+    document.getElementById('btn-ortu-logout').addEventListener('click', function () {
+      window.ShuttleApp.confirmDialog(
+        'Keluar dari Daftar Pantau?',
+        'Data NIS anak yang tersimpan di perangkat ini akan dihapus.',
+        'Ya, Keluar',
+        'danger'
+      ).then(function (ok) {
+        if (!ok) return;
+        saveChildren([]);
+        window.ShuttleApp.state.parentData = null;
+        window.ShuttleApp.cache.resetAll('PARENT_AUTH');
+        renderLoginScreen(root, false);
+        window.ShuttleApp.showModalToast({ state: 'info', title: 'Keluar Berhasil', desc: 'Daftar pantau perangkat dibersihkan.', autoCloseMs: 2000 });
+      });
+    });
+  }
+
+  function refreshNow() {
+    const root = document.getElementById('view-root');
+    const saved = loadSavedChildren();
+    if (!root || !saved.length) return Promise.resolve();
+    return refreshChildrenStatus(root, saved, false, window.ShuttleApp.getNavToken());
+  }
+
+  function render(root, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (window.ShuttleApp.state.portalMode !== 'ORTU' || !window.ShuttleApp.isNavActive(token)) return Promise.resolve();
+    const saved = loadSavedChildren();
+    if (!saved.length) {
+      renderLoginScreen(root, false);
+      return Promise.resolve();
+    } else if (window.ShuttleApp.state.parentData) {
+      renderDashboard(root, window.ShuttleApp.state.parentData, saved);
+      startPolling(root);
+      return Promise.resolve();
+    } else {
+      root.innerHTML = '<section class="card center-box"><p class="text-body-xs muted" style="margin:0;">Mengambil posisi terbaru armada anak…</p></section>';
+      return refreshChildrenStatus(root, saved, true, token);
+    }
+  }
+
+  window.ShuttleParent = {
+    render: render,
+    refreshNow: refreshNow,
+    stopPolling: stopPolling
+  };
+})();
+</script>

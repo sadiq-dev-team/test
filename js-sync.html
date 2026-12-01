@@ -1,0 +1,146 @@
+<script>
+(function () {
+  'use strict';
+
+  const QUEUE_KEY = 'shuttle_offline_queue_v1';
+  let wakeLockSentinel = null;
+  let syncingNow = false;
+
+  function loadQueue() {
+    try {
+      const raw = localStorage.getItem(QUEUE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveQueue(items) {
+    try {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(items || []));
+    } catch (ignore) {}
+    updatePill();
+  }
+
+  function enqueue(type, payload) {
+    const q = loadQueue();
+    q.push({
+      id: 'Q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      type: type,
+      payload: payload,
+      clientTimestamp: new Date().toISOString()
+    });
+    saveQueue(q);
+  }
+
+  function updatePill(forceState) {
+    const pill = document.getElementById('hdr-sync-pill');
+    const txt = document.getElementById('hdr-sync-text');
+    if (!pill || !txt) return;
+
+    const pending = loadQueue().length;
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    pill.className = 'badge sync-pill-compact ';
+    if (syncingNow) {
+      pill.className += 'badge-info';
+      txt.textContent = 'Menyinkronkan… (' + pending + ')';
+    } else if (forceState === 'error') {
+      pill.className += 'badge-danger';
+      txt.textContent = 'Gagal Sinkron (' + pending + ')';
+    } else if (isOffline || pending > 0) {
+      pill.className += 'badge-warning';
+      txt.textContent = isOffline
+        ? ('Offline · ' + pending + ' antrean')
+        : ('Lokal (' + pending + ')');
+    } else {
+      pill.className += 'badge-success';
+      txt.textContent = 'Tersinkron';
+    }
+  }
+
+  function flushQueue() {
+    const q = loadQueue();
+    if (!q.length || syncingNow) return Promise.resolve({ processed: 0 });
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      updatePill();
+      return Promise.resolve({ processed: 0, offline: true });
+    }
+    syncingNow = true;
+    updatePill();
+
+    const mockRole = (window.ShuttleApp && window.ShuttleApp.state.mockRole) || '';
+    return window.ShuttleApp.api('apiSyncOfflineQueue', q, mockRole)
+      .then(function (res) {
+        syncingNow = false;
+        if (res && res.failed === 0) {
+          saveQueue([]);
+          window.ShuttleApp.toast(res.processed + ' data antrean offline berhasil disinkronkan.', 'success');
+        } else if (res && res.processed > 0) {
+          const remaining = q.slice(res.processed);
+          saveQueue(remaining);
+          updatePill('error');
+        } else {
+          updatePill('error');
+        }
+        return res;
+      })
+      .catch(function () {
+        syncingNow = false;
+        updatePill('error');
+        return { processed: 0, error: true };
+      });
+  }
+
+  /* ================= Screen Wake Lock API (Untuk HP Driver) ================= */
+  function requestWakeLock() {
+    if (!('wakeLock' in navigator) || !navigator.wakeLock) {
+      return Promise.resolve(false);
+    }
+    if (wakeLockSentinel) return Promise.resolve(true);
+    return navigator.wakeLock.request('screen')
+      .then(function (sentinel) {
+        wakeLockSentinel = sentinel;
+        sentinel.addEventListener('release', function () {
+          wakeLockSentinel = null;
+        });
+        return true;
+      })
+      .catch(function () {
+        wakeLockSentinel = null;
+        return false;
+      });
+  }
+
+  function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      try { wakeLockSentinel.release(); } catch (ignore) {}
+      wakeLockSentinel = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && window.ShuttleApp && window.ShuttleApp.state.activeTrip) {
+      requestWakeLock();
+    }
+  });
+
+  window.addEventListener('online', function () {
+    updatePill();
+    flushQueue();
+  });
+  window.addEventListener('offline', function () {
+    updatePill();
+  });
+
+  window.ShuttleSync = {
+    loadQueue: loadQueue,
+    enqueue: enqueue,
+    flushQueue: flushQueue,
+    updatePill: updatePill,
+    requestWakeLock: requestWakeLock,
+    releaseWakeLock: releaseWakeLock
+  };
+})();
+</script>

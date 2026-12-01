@@ -1,0 +1,1146 @@
+<script>
+(function () {
+  'use strict';
+
+  let gpsTimer = null;
+  let gpsWatchId = null;
+  let gpsReady = false;
+  let gpsCoords = null;
+  let gpsErrorMsg = '';
+  let lastGpsText = 'Memeriksa izin GPS…';
+  let searchFilter = '';
+  let mobileDrvPane = 'list';
+  let completedTripSummary = null;
+  let isAddingStudent = false;
+  let selectedManifestId = '';
+
+  function isSimOrPreviewMode() {
+    const u = window.ShuttleApp.state.user;
+    return Boolean(window.MOCK_GAS_BACKEND || (u && u.isSimulated));
+  }
+
+  function stopGpsLoop() {
+    if (gpsTimer) {
+      clearInterval(gpsTimer);
+      gpsTimer = null;
+    }
+    if (gpsWatchId !== null && navigator.geolocation && typeof navigator.geolocation.clearWatch === 'function') {
+      navigator.geolocation.clearWatch(gpsWatchId);
+      gpsWatchId = null;
+    }
+  }
+
+  function updateGpsDomIndicators() {
+    const statusEl = document.getElementById('drv-gps-status');
+    if (statusEl) {
+      statusEl.textContent = lastGpsText;
+      statusEl.className = 'badge badge-xs ' + (gpsReady ? 'badge-success' : 'badge-danger');
+    }
+    const gateEl = document.getElementById('drv-gps-gate');
+    if (gateEl) {
+      if (gpsReady) {
+        gateEl.className = 'banner banner-success';
+        gateEl.innerHTML = '<span><strong>GPS Aktif Otomatis:</strong> ' + window.ShuttleApp.esc(lastGpsText) + '</span><span class="badge badge-success badge-xs">Siap</span>';
+      } else {
+        gateEl.className = 'banner banner-danger';
+        gateEl.innerHTML = '<span><strong>Izin Lokasi GPS Wajib:</strong> ' + window.ShuttleApp.esc(gpsErrorMsg || 'Aktifkan izin lokasi browser untuk memulai perjalanan.') + '</span>' +
+          '<button type="button" class="btn btn-secondary btn-compact" id="btn-retry-gps">Aktifkan GPS</button>';
+        const retryBtn = document.getElementById('btn-retry-gps');
+        if (retryBtn) {
+          retryBtn.addEventListener('click', function () {
+            acquireMandatoryGps(null, true);
+          });
+        }
+      }
+    }
+  }
+
+  function sendGpsPayload(trip, lat, lng) {
+    if (!trip) return;
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    const payload = {
+      idMobil: trip.idMobil,
+      idTrip: trip.idTrip,
+      lat: lat,
+      lng: lng,
+      checkpoint: trip.checkpointSaatIni
+    };
+    window.ShuttleApp.api('apiPingGps', payload, mockRole)
+      .then(function (gpsRes) {
+        trip.gps = gpsRes;
+        if (window.ShuttleApp.state.currentTab === 'driver' && (window.innerWidth >= 768 || mobileDrvPane === 'map')) {
+          renderMiniMap(trip);
+        }
+      })
+      .catch(function () {
+        window.ShuttleSync.enqueue('GPS_PING', payload);
+      });
+  }
+
+  function applyFallbackSimGps(cb) {
+    const sc = window.ShuttleApp.state.schoolCoords || { lat: -5.0445, lng: 119.571671 };
+    gpsCoords = { lat: Number(sc.lat), lng: Number(sc.lng) };
+    gpsReady = true;
+    gpsErrorMsg = '';
+    lastGpsText = 'GPS Otomatis (Simulasi)';
+    updateGpsDomIndicators();
+    if (cb) cb(true);
+  }
+
+  function acquireMandatoryGps(cb, showPromptFeedback) {
+    if (!navigator.geolocation) {
+      if (isSimOrPreviewMode()) {
+        applyFallbackSimGps(cb);
+      } else {
+        gpsReady = false;
+        gpsErrorMsg = 'Perangkat atau browser ini tidak mendukung layanan GPS.';
+        lastGpsText = 'GPS Tidak Didukung';
+        updateGpsDomIndicators();
+        if (cb) cb(false);
+      }
+      return;
+    }
+
+    if (showPromptFeedback) {
+      window.ShuttleApp.showModalToast({ state: 'loading', title: 'Memeriksa Izin GPS…', autoCloseMs: 0 });
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        gpsCoords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        gpsReady = true;
+        gpsErrorMsg = '';
+        lastGpsText = 'GPS Aktif · ' + new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+        updateGpsDomIndicators();
+
+        if (gpsWatchId === null && typeof navigator.geolocation.watchPosition === 'function') {
+          gpsWatchId = navigator.geolocation.watchPosition(
+            function (watchPos) {
+              gpsCoords = { lat: watchPos.coords.latitude, lng: watchPos.coords.longitude };
+              gpsReady = true;
+              lastGpsText = 'GPS Aktif · ' + new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+              const stEl = document.getElementById('drv-gps-status');
+              if (stEl) stEl.textContent = lastGpsText;
+            },
+            function () {},
+            { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 }
+          );
+        }
+
+        if (showPromptFeedback) {
+          window.ShuttleApp.showModalToast({ state: 'success', title: 'GPS Diaktifkan', desc: lastGpsText, autoCloseMs: 1800 });
+        }
+        const activeTrip = window.ShuttleApp.state.activeTrip;
+        if (activeTrip && activeTrip.statusTrip !== 'SELESAI') {
+          sendGpsPayload(activeTrip, gpsCoords.lat, gpsCoords.lng);
+        }
+        if (cb) cb(true);
+      },
+      function () {
+        if (isSimOrPreviewMode()) {
+          applyFallbackSimGps(function (ok) {
+            if (showPromptFeedback) {
+              window.ShuttleApp.showModalToast({ state: 'info', title: 'GPS Simulasi Aktif', autoCloseMs: 1600 });
+            }
+            if (cb) cb(ok);
+          });
+        } else {
+          gpsReady = false;
+          gpsErrorMsg = 'Izin lokasi ditolak. Aktifkan izin lokasi di pengaturan browser lalu coba lagi.';
+          lastGpsText = 'Izin GPS Wajib';
+          updateGpsDomIndicators();
+          if (showPromptFeedback) {
+            window.ShuttleApp.showModalToast({ state: 'danger', title: 'Izin Lokasi Ditolak', desc: gpsErrorMsg, autoCloseMs: 3000 });
+          }
+          if (cb) cb(false);
+        }
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 10000 }
+    );
+  }
+
+  function ensureGpsLoop(trip) {
+    if (gpsTimer) {
+      clearInterval(gpsTimer);
+      gpsTimer = null;
+    }
+    if (!trip || trip.statusTrip === 'SELESAI') {
+      stopGpsLoop();
+      window.ShuttleSync.releaseWakeLock();
+      return;
+    }
+    window.ShuttleSync.requestWakeLock();
+    acquireMandatoryGps(null, false);
+    const sec = Math.max(15, Number(window.ShuttleApp.state.settings.GPS_INTERVAL_SECONDS || 30));
+    gpsTimer = setInterval(function () {
+      const cur = window.ShuttleApp.state.activeTrip;
+      if (window.ShuttleApp.state.currentTab === 'driver' && cur && cur.statusTrip !== 'SELESAI') {
+        if (gpsCoords) sendGpsPayload(cur, gpsCoords.lat, gpsCoords.lng);
+        else acquireMandatoryGps(null, false);
+      } else {
+        stopGpsLoop();
+      }
+    }, sec * 1000);
+  }
+
+  function getTripStage(trip) {
+    if (!trip) return 'NONE';
+    if (trip.statusTrip === 'SELESAI') return 'SELESAI';
+    const cp = String(trip.checkpointSaatIni || '');
+    if (cp.indexOf('Jalan') === 0) return 'JALAN';
+    return 'PERSIAPAN';
+  }
+
+  function formatAbsenceReason(alasan) {
+    const code = String(alasan || '').toUpperCase();
+    if (code === 'IZIN') return 'Tidak Ikut · Izin';
+    if (code === 'SAKIT') return 'Tidak Ikut · Sakit';
+    if (code === 'PINDAH_ARMADA') return 'Tidak Ikut · Pindah Armada';
+    if (code === 'DIJEMPUT_ORTU') return 'Tidak Ikut · Dijemput/Diantar Ortu';
+    return 'Tidak Ikut · ' + (code || 'Batal');
+  }
+
+  function syncCustomSelectDisplay(id, nextValue) {
+    const wrap = document.querySelector('[data-s-select="' + id + '"]');
+    if (!wrap) return;
+    const menu = wrap.querySelector('.s-select-menu');
+    const txt = wrap.querySelector('.s-select-text');
+    if (!menu || !txt) return;
+    wrap.setAttribute('data-value', nextValue);
+    menu.querySelectorAll('.s-select-option').forEach(function (opt) {
+      const match = opt.getAttribute('data-value') === String(nextValue);
+      opt.setAttribute('aria-selected', match ? 'true' : 'false');
+      if (match) {
+        const sp = opt.querySelector('span');
+        if (sp) txt.textContent = sp.textContent;
+      }
+    });
+  }
+
+  function renderMiniMap(trip) {
+    if (!document.getElementById('drv-mini-map')) return;
+    const markers = [];
+    if (trip.gps && trip.gps.lat && trip.gps.lng) {
+      markers.push({
+        key: trip.idMobil,
+        kind: 'bus',
+        label: trip.namaMobil,
+        fleetCode: trip.namaMobil,
+        fleetIndex: 0,
+        isMoving: getTripStage(trip) === 'JALAN',
+        lat: trip.gps.lat,
+        lng: trip.gps.lng,
+        popupHtml: '<strong>' + window.ShuttleApp.esc(trip.namaMobil) + '</strong><br>' + window.ShuttleApp.esc(trip.checkpointSaatIni)
+      });
+    }
+    (trip.manifest || []).forEach(function (st) {
+      if (st.koordinatRumah && st.statusSiswa !== 'BATAL_JEMPUT') {
+        const parts = String(st.koordinatRumah).split(',').map(Number);
+        if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+          markers.push({
+            key: 'st-' + st.nis,
+            kind: 'student',
+            label: st.namaSiswa.split(' ')[0],
+            lat: parts[0],
+            lng: parts[1],
+            popupHtml: '<strong>' + window.ShuttleApp.esc(st.namaSiswa) + '</strong><br>' + window.ShuttleApp.esc(st.alamatSingkat)
+          });
+        }
+      }
+    });
+    window.ShuttleMap.renderMap('drv-mini-map', {
+      schoolCoords: window.ShuttleApp.state.schoolCoords,
+      markers: markers
+    });
+  }
+
+  function buildWaLink(student, trip) {
+    const num = String(student.noWaOrtu || '').replace(/[^0-9]/g, '');
+    if (!num) return '';
+    const statusMap = {
+      NAIK: 'sudah NAIK ke mobil antar-jemput (' + trip.namaMobil + ') dan sedang dalam perjalanan.',
+      TURUN: 'sudah TURUN / TIBA dengan selamat.',
+      MENUNGGU: 'tercatat dalam manifest rute (' + trip.namaRute + ').',
+      BATAL_JEMPUT: 'tercatat tidak ikut pada jadwal antar-jemput hari ini.'
+    };
+    const msg = 'Assalamu\'alaikum Bapak/Ibu Wali ' + student.namaSiswa +
+      '. Menginformasikan bahwa ananda ' + (statusMap[student.statusSiswa] || 'dalam pemantauan rute antar-jemput SADIQ.');
+    return 'https://wa.me/' + num + '?text=' + encodeURIComponent(msg);
+  }
+
+  function handleStudentStatusChange(root, trip, student, newStatus) {
+    const mockRole = window.ShuttleApp.state.mockRole || '';
+    student.statusSiswa = newStatus;
+    if (newStatus === 'NAIK' && !student.waktuNaik) student.waktuNaik = new Date().toTimeString().slice(0, 8);
+    if (newStatus === 'TURUN') student.waktuTurun = new Date().toTimeString().slice(0, 8);
+    if (newStatus === 'MENUNGGU') { student.waktuNaik = ''; student.waktuTurun = ''; }
+
+    updateDriverPartialDom(root, trip);
+
+    const payload = {
+      idLog: student.idLog,
+      idTrip: trip.idTrip,
+      nis: student.nis,
+      statusSiswa: newStatus,
+      metodeVerifikasi: 'CHECKLIST'
+    };
+
+    window.ShuttleApp.showModalToast({
+      state: 'loading',
+      title: student.namaSiswa,
+      desc: 'Menyimpan status ' + newStatus + '…',
+      autoCloseMs: 0
+    });
+
+    window.ShuttleApp.api('apiUpdateStudentStatus', payload, mockRole)
+      .then(function () {
+        window.ShuttleApp.cache.invalidate('monitor');
+        window.ShuttleApp.cache.invalidate('reports');
+        window.ShuttleApp.showModalToast({
+          state: 'success',
+          title: student.namaSiswa,
+          desc: 'Ditandai ' + newStatus,
+          autoCloseMs: 1800
+        });
+      })
+      .catch(function () {
+        window.ShuttleSync.enqueue('STUDENT_STATUS', payload);
+        window.ShuttleApp.showModalToast({
+          state: 'warning',
+          title: 'Tersimpan Offline',
+          desc: student.namaSiswa + ' masuk antrean lokal.',
+          autoCloseMs: 2200
+        });
+      });
+  }
+
+  function openMarkStudentAbsentDialog(root, trip, student) {
+    const esc = window.ShuttleApp.esc;
+    const reasonOpts = [
+      { value: 'IZIN', label: 'Tidak Jadi Berangkat (Izin)' },
+      { value: 'SAKIT', label: 'Tidak Jadi Berangkat (Sakit)' },
+      { value: 'PINDAH_ARMADA', label: 'Pindah Armada' },
+      { value: 'DIJEMPUT_ORTU', label: 'Dijemput / Diantar Orang Tua' }
+    ];
+
+    window.ShuttleApp.showDialog({
+      title: 'Keterangan Siswa Tidak Naik',
+      html: '<div class="col-gap">' +
+        '<p class="text-body-xs" style="margin:0;">Tandai <strong>' + esc(student.namaSiswa) + '</strong> tidak ikut pada sesi ini. Kartu akan terkunci tanpa tombol Naik/Turun dan hanya menampilkan alasan.</p>' +
+        '<div class="field"><label class="field-label" for="drv-absent-reason">Alasan Tidak Naik</label>' +
+          window.ShuttleApp.renderSelect({ id: 'drv-absent-reason', value: 'IZIN', options: reasonOpts }) +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="drv-absent-note">Catatan Singkat (Opsional)</label>' +
+          '<input class="input" id="drv-absent-note" placeholder="Misal: Konfirmasi orang tua / naik mobil 02">' +
+        '</div>' +
+      '</div>',
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Simpan Keterangan',
+          className: 'btn-warning',
+          onClick: function () {
+            const alasan = window.ShuttleApp.getSelectValue('drv-absent-reason') || 'IZIN';
+            const catatan = document.getElementById('drv-absent-note').value.trim();
+            window.ShuttleApp.closeDialog();
+            const mockRole = window.ShuttleApp.state.mockRole || '';
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Menyimpan Keterangan',
+              task: function () {
+                return window.ShuttleApp.api('apiSaveException', {
+                  nis: student.nis,
+                  tanggal: trip.tanggal || window.ShuttleApp.todayIsoLocal(),
+                  sesi: trip.sesi,
+                  alasan: alasan,
+                  catatan: catatan
+                }, mockRole);
+              },
+              successTitle: 'Keterangan Tersimpan',
+              successDesc: student.namaSiswa + ' · ' + formatAbsenceReason(alasan),
+              autoCloseMs: 2000
+            }).then(function () {
+              student.statusSiswa = 'BATAL_JEMPUT';
+              student.exception = { alasan: alasan, catatan: catatan };
+              window.ShuttleApp.cache.invalidate('exceptions');
+              window.ShuttleApp.cache.invalidate('monitor');
+              window.ShuttleApp.cache.invalidate('reports');
+              updateDriverPartialDom(root, trip);
+              if (window.innerWidth >= 768 || mobileDrvPane === 'map') renderMiniMap(trip);
+            }).catch(function () {});
+          }
+        }
+      ]
+    });
+  }
+
+  function buildStatsHtml(manifest) {
+    const naikCount = manifest.filter(function (s) { return s.statusSiswa === 'NAIK'; }).length;
+    const turunCount = manifest.filter(function (s) { return s.statusSiswa === 'TURUN'; }).length;
+    const waitingCount = manifest.filter(function (s) { return s.statusSiswa === 'MENUNGGU'; }).length;
+    const batalCount = manifest.filter(function (s) { return s.statusSiswa === 'BATAL_JEMPUT'; }).length;
+    return '<div class="stat-cell"><span class="stat-cell-label">Menunggu</span><span class="stat-cell-val">' + waitingCount + '</span></div>' +
+      '<div class="stat-cell"><span class="stat-cell-label">Naik</span><span class="stat-cell-val" style="color:var(--text-brand);">' + naikCount + '</span></div>' +
+      '<div class="stat-cell"><span class="stat-cell-label">Turun</span><span class="stat-cell-val" style="color:var(--text-success);">' + turunCount + '</span></div>' +
+      '<div class="stat-cell"><span class="stat-cell-label">Tidak Ikut</span><span class="stat-cell-val" style="color:var(--text-warning);">' + batalCount + '</span></div>';
+  }
+
+  function buildStageStepperHtml(stage) {
+    const steps = [
+      { id: 'PERSIAPAN', label: '1. Persiapan' },
+      { id: 'JALAN', label: '2. Jalan' },
+      { id: 'SELESAI', label: '3. Selesai' }
+    ];
+    const activeIdx = stage === 'SELESAI' ? 2 : (stage === 'JALAN' ? 1 : 0);
+    return '<div class="stage-stepper" aria-label="Alur Progresif Perjalanan">' +
+      steps.map(function (st, idx) {
+        let cls = '';
+        if (idx < activeIdx || (stage === 'SELESAI' && idx === 2)) cls = 'is-done';
+        else if (idx === activeIdx) cls = 'is-active';
+        return '<div class="stage-step ' + cls + '">' +
+          (cls === 'is-done' ? '<svg class="icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>' : '') +
+          '<span>' + st.label + '</span>' +
+        '</div>';
+      }).join('') +
+    '</div>';
+  }
+
+  function buildStudentListHtml(trip) {
+    const esc = window.ShuttleApp.esc;
+    const stage = getTripStage(trip);
+    const isPagi = trip.sesi === 'PAGI';
+    const showPhoto = Boolean(window.ShuttleVerify && window.ShuttleVerify.canUsePhoto());
+    const manifest = trip.manifest || [];
+    const filteredManifest = manifest.filter(function (st) {
+      if (!searchFilter) return true;
+      const q = searchFilter.toLowerCase();
+      return st.namaSiswa.toLowerCase().indexOf(q) !== -1 ||
+        st.nis.toLowerCase().indexOf(q) !== -1 ||
+        st.kelas.toLowerCase().indexOf(q) !== -1;
+    });
+
+    if (!filteredManifest.length) {
+      return '<div class="text-caption muted">Tidak ada siswa yang cocok dengan filter.</div>';
+    }
+
+    const canMarkBoarding = (isPagi && stage === 'JALAN') || (!isPagi && stage === 'PERSIAPAN');
+    const canMarkDrop = !isPagi && stage === 'JALAN';
+
+    return '<div class="data-card-grid">' + filteredManifest.map(function (st) {
+      const hasException = st.statusSiswa === 'BATAL_JEMPUT' || Boolean(st.exception);
+      const isUnboardedPulangJalan = !isPagi && stage === 'JALAN' && st.statusSiswa === 'MENUNGGU';
+      const isNonBoarding = hasException || isUnboardedPulangJalan;
+
+      let badgeCls = 'badge-neutral';
+      let statusLabel = st.statusSiswa.replace('_', ' ');
+      if (isNonBoarding) {
+        badgeCls = 'badge-warning';
+        statusLabel = 'TIDAK IKUT';
+      } else if (st.statusSiswa === 'NAIK') {
+        badgeCls = 'badge-brand';
+      } else if (st.statusSiswa === 'TURUN') {
+        badgeCls = 'badge-success';
+      }
+
+      const reasonText = hasException
+        ? formatAbsenceReason(st.exception && st.exception.alasan)
+        : (isUnboardedPulangJalan ? 'Tidak Ikut · Tidak Naik di Tahap Persiapan' : '');
+
+      const waUrl = buildWaLink(st, trip);
+      let footHtml = '';
+
+      if (isNonBoarding) {
+        // Siswa tidak ikut naik: TIDAK ada tombol status (Naik/Turun/Foto/Batal), hanya label alasan saja
+        footHtml = '<span class="badge badge-warning badge-xs">' + esc(reasonText) + '</span>' +
+          (st.exception && st.exception.catatan ? '<span class="text-caption muted">' + esc(st.exception.catatan) + '</span>' : '');
+      } else {
+        let actionsHtml = '';
+        if (isPagi && stage === 'PERSIAPAN') {
+          actionsHtml = '<span class="text-caption muted">Siap saat tahap Jalan</span>';
+        } else if (canMarkBoarding) {
+          actionsHtml = '<button type="button" class="btn ' + (st.statusSiswa === 'NAIK' ? 'btn-primary' : 'btn-secondary') + ' btn-compact" data-st-action="NAIK" data-nis="' + esc(st.nis) + '">Naik</button>' +
+            (st.statusSiswa === 'NAIK'
+              ? '<button type="button" class="btn btn-ghost btn-compact" data-st-action="MENUNGGU" data-nis="' + esc(st.nis) + '">Batal</button>'
+              : '<button type="button" class="btn btn-ghost btn-compact" data-st-absent="' + esc(st.nis) + '">Tidak Ikut</button>');
+        } else if (canMarkDrop) {
+          actionsHtml = '<button type="button" class="btn ' + (st.statusSiswa === 'TURUN' ? 'btn-success' : 'btn-primary') + ' btn-compact" data-st-action="TURUN" data-nis="' + esc(st.nis) + '">Turun</button>' +
+            (st.statusSiswa === 'TURUN' ? '<button type="button" class="btn btn-ghost btn-compact" data-st-action="NAIK" data-nis="' + esc(st.nis) + '">Masih Naik</button>' : '');
+        }
+        footHtml = actionsHtml +
+          (waUrl ? '<a class="btn btn-secondary btn-compact" href="' + esc(waUrl) + '" target="_blank" rel="noopener" aria-label="WhatsApp ortu ' + esc(st.namaSiswa) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-whatsapp"></use></svg></a>' : '') +
+          (showPhoto && !(isPagi && stage === 'PERSIAPAN') ? '<button type="button" class="btn btn-secondary btn-compact" data-st-photo="' + esc(st.nis) + '" aria-label="Foto bukti ' + esc(st.namaSiswa) + '"><svg class="icon-sm" aria-hidden="true"><use href="#i-camera"></use></svg></button>' : '');
+      }
+
+      return '<article class="data-card ' + (isNonBoarding ? 'is-batal' : '') + '">' +
+        '<div class="data-card-head" style="cursor:pointer;" data-focus-student="st-' + esc(st.nis) + '">' +
+          '<div class="data-card-titles">' +
+            '<div class="data-card-title">' + esc(st.urutanJemput) + '. ' + esc(st.namaSiswa) + '</div>' +
+            '<div class="data-card-sub">' + esc(st.kelas) + ' · NIS ' + esc(st.nis) + '</div>' +
+          '</div>' +
+          '<span class="badge badge-xs ' + badgeCls + '">' + esc(statusLabel) + '</span>' +
+        '</div>' +
+        '<div class="data-card-meta">' +
+          '<div class="data-meta-item"><span class="data-meta-label">Alamat</span><span class="data-meta-val">' + esc(st.alamatSingkat || '-') + '</span></div>' +
+          '<div class="data-meta-item"><span class="data-meta-label">' + (isNonBoarding ? 'Keterangan' : 'Waktu') + '</span><span class="data-meta-val">' +
+            (isNonBoarding ? esc(reasonText) : esc((st.waktuNaik ? st.waktuNaik.slice(0, 5) : '-') + ' / ' + (st.waktuTurun ? st.waktuTurun.slice(0, 5) : '-'))) +
+          '</span></div>' +
+        '</div>' +
+        '<div class="data-card-foot">' + footHtml + '</div>' +
+      '</article>';
+    }).join('') + '</div>';
+  }
+
+  function openAddStudentToManifestDialog(root, trip) {
+    if (isAddingStudent) return;
+    const manifest = trip.manifest || [];
+    const existingNis = {};
+    manifest.forEach(function (m) { existingNis[String(m.nis)] = true; });
+
+    const candidates = (window.ShuttleApp.state.siswaLookup || []).filter(function (s) {
+      return !existingNis[String(s.nis)];
+    });
+    if (!candidates.length) {
+      window.ShuttleApp.showModalToast({
+        state: 'info',
+        title: 'Semua Siswa Terdaftar',
+        desc: 'Seluruh siswa aktif sudah masuk dalam manifest perjalanan ini.',
+        autoCloseMs: 2200
+      });
+      return;
+    }
+
+    const opts = candidates.map(function (s) {
+      return { value: s.nis, label: s.namaSiswa + ' (' + s.kelas + ' · ' + s.nis + ')' };
+    });
+
+    window.ShuttleApp.showDialog({
+      title: 'Tambah Siswa ke Manifest ' + (trip.sesi === 'PAGI' ? 'Penjemputan' : 'Pengantaran'),
+      html: '<div class="col-gap">' +
+        '<p class="text-body-xs muted" style="margin:0;">Siswa ditambahkan untuk manifest aktif ini dan otomatis ditandai <strong>Pindah Armada</strong> pada manifest asalnya hari ini.</p>' +
+        '<div class="field"><label class="field-label" for="drv-add-student-nis">Pilih Siswa Aktif</label>' +
+          window.ShuttleApp.renderSelect({ id: 'drv-add-student-nis', value: opts[0].value, options: opts }) +
+        '</div>' +
+      '</div>',
+      actions: [
+        { label: 'Batal', className: 'btn-secondary' },
+        {
+          label: 'Tambahkan (Naik)',
+          className: 'btn-primary',
+          onClick: function (_dlg, btnEl) {
+            if (isAddingStudent) return;
+            const pickedNis = window.ShuttleApp.getSelectValue('drv-add-student-nis');
+            if (!pickedNis) {
+              window.ShuttleApp.setDialogError('Pilih siswa terlebih dahulu.');
+              return;
+            }
+            if ((trip.manifest || []).some(function (m) { return String(m.nis) === String(pickedNis); })) {
+              window.ShuttleApp.setDialogError('Siswa sudah ada di dalam manifest perjalanan ini.');
+              return;
+            }
+            isAddingStudent = true;
+            if (btnEl) btnEl.disabled = true;
+            window.ShuttleApp.closeDialog();
+
+            const mockRole = window.ShuttleApp.state.mockRole || '';
+            window.ShuttleApp.runWithFeedback({
+              loadingTitle: 'Menambahkan ke Manifest',
+              task: function () { return window.ShuttleApp.api('apiAddStudentToTrip', trip.idTrip, pickedNis, mockRole); },
+              successTitle: 'Siswa Ditambahkan',
+              successDesc: function (item) { return item.namaSiswa + ' (Naik ke mobil)'; },
+              autoCloseMs: 2000
+            }).then(function (newItem) {
+              isAddingStudent = false;
+              const dupIdx = trip.manifest.findIndex(function (m) { return String(m.nis) === String(newItem.nis); });
+              if (dupIdx === -1) trip.manifest.push(newItem);
+              else trip.manifest[dupIdx] = newItem;
+              window.ShuttleApp.cache.invalidate('exceptions');
+              window.ShuttleApp.cache.invalidate('monitor');
+              window.ShuttleApp.cache.invalidate('reports');
+              updateDriverPartialDom(root, trip);
+              if (window.innerWidth >= 768 || mobileDrvPane === 'map') renderMiniMap(trip);
+            }).catch(function () {
+              isAddingStudent = false;
+            });
+          }
+        }
+      ]
+    });
+  }
+
+  function bindStudentListEvents(root, trip) {
+    const listWrap = document.getElementById('drv-student-list');
+    if (!listWrap) return;
+    const manifest = trip.manifest || [];
+
+    listWrap.querySelectorAll('[data-focus-student]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        const key = el.getAttribute('data-focus-student');
+        if (window.innerWidth < 768 && mobileDrvPane !== 'map') {
+          mobileDrvPane = 'map';
+          root.querySelectorAll('[data-drv-pane]').forEach(function (b) {
+            b.setAttribute('aria-selected', String(b.getAttribute('data-drv-pane') === 'map'));
+          });
+          const pList = document.getElementById('drv-pane-list');
+          const pMap = document.getElementById('drv-pane-map');
+          if (pList) pList.classList.add('mobile-pane-hidden');
+          if (pMap) pMap.classList.remove('mobile-pane-hidden');
+          setTimeout(function () {
+            renderMiniMap(trip);
+            window.ShuttleMap.focusAndBlinkMarker('drv-mini-map', key);
+          }, 60);
+        } else {
+          window.ShuttleMap.focusAndBlinkMarker('drv-mini-map', key);
+        }
+      });
+    });
+
+    listWrap.querySelectorAll('[data-st-action]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nis = btn.getAttribute('data-nis');
+        const nextSt = btn.getAttribute('data-st-action');
+        const student = manifest.find(function (m) { return m.nis === nis; });
+        if (student) handleStudentStatusChange(root, trip, student, nextSt);
+      });
+    });
+
+    listWrap.querySelectorAll('[data-st-absent]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nis = btn.getAttribute('data-st-absent');
+        const student = manifest.find(function (m) { return m.nis === nis; });
+        if (student) openMarkStudentAbsentDialog(root, trip, student);
+      });
+    });
+
+    listWrap.querySelectorAll('[data-st-photo]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nis = btn.getAttribute('data-st-photo');
+        const student = manifest.find(function (m) { return m.nis === nis; });
+        if (!student) return;
+        window.ShuttleVerify.openPhotoUploadDialog(trip.idTrip, student, trip.sesi === 'PAGI' ? 'NAIK' : 'TURUN', function (res) {
+          student.statusSiswa = res.log.Status_Siswa;
+          student.urlFotoDrive = res.fileUrl;
+          student.metodeVerifikasi = 'FOTO';
+          updateDriverPartialDom(root, trip);
+        });
+      });
+    });
+  }
+
+  function updateDriverPartialDom(root, trip) {
+    const manifest = trip.manifest || [];
+    const statEl = document.getElementById('drv-stat-strip');
+    if (statEl) statEl.innerHTML = buildStatsHtml(manifest);
+
+    const titleEl = document.getElementById('drv-manifest-title');
+    if (titleEl) titleEl.textContent = 'Manifest (' + manifest.length + ')';
+
+    const listEl = document.getElementById('drv-student-list');
+    if (listEl) {
+      listEl.innerHTML = buildStudentListHtml(trip);
+      bindStudentListEvents(root, trip);
+    }
+  }
+
+  function renderStartTripScreen(root, presetSesi) {
+    stopGpsLoop();
+    const esc = window.ShuttleApp.esc;
+    const rutes = window.ShuttleApp.state.armadaRute || [];
+    const manifestConfigs = window.ShuttleApp.state.manifestConfigs || [];
+    const defaultHour = new Date().getHours();
+    const defaultSesi = presetSesi || (defaultHour < 11 ? 'PAGI' : 'PULANG');
+
+    if (selectedManifestId && !manifestConfigs.some(function (m) { return String(m.idManifest) === selectedManifestId; })) {
+      selectedManifestId = '';
+    }
+    const activePreset = manifestConfigs.find(function (m) { return String(m.idManifest) === selectedManifestId; }) || null;
+
+    const ruteOptions = rutes.map(function (r) {
+      return { value: r.ID_Rute, label: r.Nama_Rute + ' (' + r.Nama_Mobil + ')' };
+    });
+    const sesiOptions = [
+      { value: 'PAGI', label: 'Penjemputan (Pagi · Ke Sekolah)' },
+      { value: 'PULANG', label: 'Pengantaran (Pulang · Ke Rumah)' }
+    ];
+
+    const u = window.ShuttleApp.state.user || {};
+    let defaultRute = activePreset ? activePreset.idRute : (rutes[0] ? rutes[0].ID_Rute : '');
+    if (!activePreset) {
+      const matchedRute = rutes.find(function (r) {
+        return String(r.Email_Driver_Default || '').toLowerCase() === String(u.email || '').toLowerCase() ||
+          (u.idArmadaDefault && String(r.ID_Mobil) === u.idArmadaDefault);
+      });
+      if (matchedRute) defaultRute = matchedRute.ID_Rute;
+    }
+    const effectiveSesi = (activePreset && (activePreset.sesi === 'PAGI' || activePreset.sesi === 'PULANG')) ? activePreset.sesi : defaultSesi;
+
+    const quickChipsHtml = '<button type="button" class="quick-manifest-chip" data-pick-manifest="" aria-pressed="' + (!activePreset) + '">Semua Siswa Rute (Manual)</button>' +
+      manifestConfigs.map(function (m) {
+        const active = selectedManifestId === String(m.idManifest);
+        const count = Array.isArray(m.nisList) ? m.nisList.length : 0;
+        return '<button type="button" class="quick-manifest-chip" data-pick-manifest="' + esc(m.idManifest) + '" aria-pressed="' + active + '">' +
+          '<span>' + esc(m.labelManifest) + '</span><span class="badge badge-neutral badge-xs">' + count + '</span></button>';
+      }).join('');
+
+    const presetSummary = activePreset
+      ? (activePreset.labelManifest + ' · ' + (activePreset.nisList || []).length + ' siswa terpilih')
+      : 'Menggunakan seluruh siswa aktif sesuai rute & sesi terpilih.';
+
+    root.innerHTML = '<section class="card center-box col-gap">' +
+      '<div class="toolbar-row">' +
+        '<div>' +
+          '<h1 class="text-title-lg" style="margin:0;">Mulai Perjalanan</h1>' +
+          '<p class="text-body-xs muted" style="margin:0;">Pilih preset manifest cepat atau atur konfigurasi perjalanan.</p>' +
+        '</div>' +
+        '<span class="badge badge-brand">' + esc(u.nama || 'Driver') + '</span>' +
+      '</div>' +
+      '<div id="drv-gps-gate" class="banner ' + (gpsReady ? 'banner-success' : 'banner-info') + '">' +
+        '<span>' + esc(gpsReady ? 'GPS Aktif Otomatis: ' + lastGpsText : 'Memeriksa izin lokasi GPS perangkat…') + '</span>' +
+      '</div>' +
+      '<div class="col-gap" style="padding:var(--spacing-xs);border:var(--border-width-thin) solid var(--border-default);border-radius:var(--radius-lg);background:var(--bg-muted);">' +
+        '<div class="toolbar-row">' +
+          '<strong class="text-label-sm">Akses Cepat Manifest Tersimpan</strong>' +
+          '<div class="row-gap">' +
+            (activePreset ? '<button type="button" class="btn btn-secondary btn-compact" id="btn-drv-edit-manifest">Ubah Manifest</button>' : '') +
+            '<button type="button" class="btn btn-secondary btn-compact" id="btn-drv-new-manifest"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Konfigurasi Baru</span></button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="quick-manifest-grid">' + quickChipsHtml + '</div>' +
+        '<div class="text-caption muted" id="drv-manifest-preview">' + esc(presetSummary) + '</div>' +
+      '</div>' +
+      '<div class="field"><label class="field-label" for="drv-select-rute">Rute & Armada</label>' +
+        window.ShuttleApp.renderSelect({ id: 'drv-select-rute', value: defaultRute, options: ruteOptions, placeholder: 'Pilih Rute…' }) +
+      '</div>' +
+      '<div class="field"><label class="field-label" for="drv-select-sesi">Jenis Sesi</label>' +
+        window.ShuttleApp.renderSelect({ id: 'drv-select-sesi', value: effectiveSesi, options: sesiOptions }) +
+      '</div>' +
+      '<div class="field"><label class="field-label" for="drv-start-note">Catatan (Opsional)</label>' +
+        '<input class="input" id="drv-start-note" placeholder="Contoh: Lalu lintas lancar">' +
+      '</div>' +
+      '<button type="button" class="btn btn-primary btn-lg btn-block" id="btn-start-trip">' +
+        '<svg class="icon-sm" aria-hidden="true"><use href="#i-bus"></use></svg>' +
+        '<span>Mulai Tahap Persiapan</span>' +
+      '</button>' +
+    '</section>';
+
+    window.ShuttleApp.bindCustomInputs(root);
+    acquireMandatoryGps(null, false);
+
+    root.querySelectorAll('[data-pick-manifest]').forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        selectedManifestId = chip.getAttribute('data-pick-manifest') || '';
+        const picked = manifestConfigs.find(function (m) { return String(m.idManifest) === selectedManifestId; });
+        if (picked) {
+          syncCustomSelectDisplay('drv-select-rute', picked.idRute);
+          if (picked.sesi === 'PAGI' || picked.sesi === 'PULANG') {
+            syncCustomSelectDisplay('drv-select-sesi', picked.sesi);
+          }
+        }
+        renderStartTripScreen(root, picked && (picked.sesi === 'PAGI' || picked.sesi === 'PULANG') ? picked.sesi : presetSesi);
+      });
+    });
+
+    const newMnfBtn = document.getElementById('btn-drv-new-manifest');
+    if (newMnfBtn) {
+      newMnfBtn.addEventListener('click', function () {
+        window.ShuttleApp.openManifestConfigDialog(null, function (savedItem) {
+          selectedManifestId = savedItem ? String(savedItem.idManifest) : '';
+          renderStartTripScreen(root);
+        });
+      });
+    }
+
+    const editMnfBtn = document.getElementById('btn-drv-edit-manifest');
+    if (editMnfBtn && activePreset) {
+      editMnfBtn.addEventListener('click', function () {
+        window.ShuttleApp.openManifestConfigDialog(activePreset, function (savedItem) {
+          selectedManifestId = savedItem ? String(savedItem.idManifest) : '';
+          renderStartTripScreen(root);
+        });
+      });
+    }
+
+    document.getElementById('btn-start-trip').addEventListener('click', function () {
+      const idRute = window.ShuttleApp.getSelectValue('drv-select-rute');
+      const sesi = window.ShuttleApp.getSelectValue('drv-select-sesi');
+      const catatan = document.getElementById('drv-start-note').value.trim();
+      if (!idRute) {
+        window.ShuttleApp.showModalToast({ state: 'warning', title: 'Pilih Rute', desc: 'Rute perjalanan wajib dipilih.', autoCloseMs: 2200 });
+        return;
+      }
+
+      const proceedStart = function () {
+        const curToken = window.ShuttleApp.getNavToken();
+        const mockRole = window.ShuttleApp.state.mockRole || '';
+        const curPreset = (window.ShuttleApp.state.manifestConfigs || []).find(function (m) {
+          return String(m.idManifest) === selectedManifestId;
+        }) || null;
+        const payload = {
+          idRute: idRute,
+          sesi: sesi,
+          catatan: catatan,
+          idManifest: curPreset ? curPreset.idManifest : '',
+          labelManifest: curPreset ? curPreset.labelManifest : '',
+          nisList: curPreset ? curPreset.nisList : null,
+          lat: gpsCoords ? gpsCoords.lat : undefined,
+          lng: gpsCoords ? gpsCoords.lng : undefined
+        };
+        window.ShuttleApp.runWithFeedback({
+          loadingTitle: 'Menyiapkan Perjalanan',
+          loadingDesc: 'Membuka Tahap Persiapan & manifest siswa…',
+          task: function () { return window.ShuttleApp.api('apiStartTrip', payload, mockRole); },
+          successTitle: 'Tahap Persiapan Siap',
+          successDesc: function (tr) { return (tr.labelManifest || tr.namaRute) + ' (' + tr.sesi + ')'; },
+          autoCloseMs: 2000
+        }).then(function (trip) {
+          completedTripSummary = null;
+          window.ShuttleApp.state.activeTrip = trip;
+          window.ShuttleApp.cache.invalidate('monitor');
+          window.ShuttleApp.cache.invalidate('reports');
+          if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'driver') return;
+          renderActiveTrip(root, trip);
+        }).catch(function () {});
+      };
+
+      if (gpsReady) {
+        proceedStart();
+      } else {
+        acquireMandatoryGps(function (ok) {
+          if (ok) proceedStart();
+          else window.ShuttleApp.showModalToast({ state: 'danger', title: 'Izin GPS Wajib Aktif', desc: 'Berikan izin lokasi browser terlebih dahulu sebelum memulai perjalanan.', autoCloseMs: 3000 });
+        }, true);
+      }
+    });
+  }
+
+  function renderCompletedStageScreen(root, trip) {
+    stopGpsLoop();
+    window.ShuttleSync.releaseWakeLock();
+    const esc = window.ShuttleApp.esc;
+    const isPagi = trip.sesi === 'PAGI';
+    const manifest = trip.manifest || [];
+    const totalCount = manifest.length;
+    const turunCount = manifest.filter(function (m) { return m.statusSiswa === 'TURUN'; }).length;
+    const batalCount = manifest.filter(function (m) { return m.statusSiswa === 'BATAL_JEMPUT'; }).length;
+
+    const statusBadgeText = isPagi ? 'Selesai · Manifest Tiba di Sekolah' : 'Selesai · Status Armada: Kembali ke sekolah';
+    const summaryDesc = isPagi
+      ? 'Sesi perjalanan dinyatakan selesai untuk manifest data siswa yang diantarkan ke sekolah. Siap memulai sesi penjemputan manifest baru atau mengakhiri sesi penjemputan hari ini.'
+      : 'Sesi perjalanan dinyatakan selesai serta status armada otomatis berubah menjadi "Kembali ke sekolah". Siap memulai sesi pengantaran manifest baru atau mengakhiri sesi pengantaran hari ini.';
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<section class="card center-box col-gap">' +
+        buildStageStepperHtml('SELESAI') +
+        '<div class="toolbar-row">' +
+          '<span class="badge badge-success">' + esc(statusBadgeText) + '</span>' +
+          '<span class="text-caption muted">' + esc((trip.labelManifest || trip.namaRute) + ' · ' + trip.namaMobil) + '</span>' +
+        '</div>' +
+        '<div>' +
+          '<h1 class="text-title-lg" style="margin:0;">Perjalanan Manifest Selesai</h1>' +
+          '<p class="text-body-xs muted" style="margin:var(--spacing-2xs) 0 0 0;">' + esc(summaryDesc) + '</p>' +
+        '</div>' +
+        '<div class="stat-strip">' +
+          '<div class="stat-cell"><span class="stat-cell-label">Manifest</span><span class="stat-cell-val">' + totalCount + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Tiba/Turun</span><span class="stat-cell-val" style="color:var(--text-success);">' + turunCount + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Tidak Ikut</span><span class="stat-cell-val" style="color:var(--text-warning);">' + batalCount + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-cell-label">Selesai Pukul</span><span class="stat-cell-val mono">' + esc((trip.waktuTiba || new Date().toTimeString().slice(0, 5)).slice(0, 5)) + '</span></div>' +
+        '</div>' +
+        '<div class="col-gap">' +
+          '<button type="button" class="btn btn-primary btn-lg btn-block" id="btn-new-manifest-session">' +
+            '<svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>' +
+            '<span>Mulai Sesi ' + (isPagi ? 'Penjemputan' : 'Pengantaran') + ' Manifest Baru</span>' +
+          '</button>' +
+          '<button type="button" class="btn btn-secondary btn-lg btn-block" id="btn-end-today-session">' +
+            '<span>Akhiri Sesi ' + (isPagi ? 'Penjemputan' : 'Pengantaran') + ' Hari Ini</span>' +
+          '</button>' +
+        '</div>' +
+      '</section>' +
+    '</div>';
+
+    document.getElementById('btn-new-manifest-session').addEventListener('click', function () {
+      const nextSesi = trip.sesi;
+      completedTripSummary = null;
+      renderStartTripScreen(root, nextSesi);
+    });
+
+    document.getElementById('btn-end-today-session').addEventListener('click', function () {
+      completedTripSummary = null;
+      stopGpsLoop();
+      window.ShuttleApp.showModalToast({
+        state: 'success',
+        title: 'Sesi Hari Ini Ditutup',
+        desc: 'Operasional ' + (isPagi ? 'penjemputan' : 'pengantaran') + ' telah diakhiri.',
+        autoCloseMs: 2200
+      });
+      renderStartTripScreen(root);
+    });
+  }
+
+  function renderActiveTrip(root, trip) {
+    const esc = window.ShuttleApp.esc;
+    const stage = getTripStage(trip);
+    if (stage === 'SELESAI') {
+      renderCompletedStageScreen(root, trip);
+      return;
+    }
+
+    ensureGpsLoop(trip);
+
+    const isPagi = trip.sesi === 'PAGI';
+    const showQr = Boolean(window.ShuttleVerify && window.ShuttleVerify.canUseQr());
+    const canAddStudent = (isPagi && stage === 'JALAN') || (!isPagi && stage === 'PERSIAPAN');
+    const canScanQr = showQr && !(isPagi && stage === 'PERSIAPAN');
+    const manifest = trip.manifest || [];
+    const isList = mobileDrvPane === 'list';
+    const isMap = mobileDrvPane === 'map';
+
+    let stageTitle = '';
+    let stageDesc = '';
+    let primaryBtnId = '';
+    let primaryBtnLabel = '';
+    let primaryBtnCls = 'btn-primary';
+
+    if (stage === 'PERSIAPAN') {
+      if (isPagi) {
+        stageTitle = 'Tahap 1 · Persiapan Penjemputan';
+        stageDesc = 'Siapkan kendaraan dan periksa daftar siswa manifest di bawah sebelum berangkat menjemput.';
+        primaryBtnId = 'btn-stage-advance';
+        primaryBtnLabel = 'Mulai Jalan (Jemput Siswa)';
+      } else {
+        stageTitle = 'Tahap 1 · Persiapan Pengantaran';
+        stageDesc = 'Catat siswa manifest yang sudah naik ke kendaraan di sekolah, atau tambahkan siswa ke manifest pengantaran.';
+        primaryBtnId = 'btn-stage-advance';
+        primaryBtnLabel = 'Mulai Jalan (Antar Siswa)';
+      }
+    } else {
+      if (isPagi) {
+        stageTitle = 'Tahap 2 · Jalan (Penjemputan)';
+        stageDesc = 'Tandai siswa yang naik ke kendaraan di titik penjemputan, atau tambahkan siswa ke manifest penjemputan.';
+        primaryBtnId = 'btn-stage-finish';
+        primaryBtnLabel = 'Selesai Penjemputan (Tiba di Sekolah)';
+        primaryBtnCls = 'btn-success';
+      } else {
+        stageTitle = 'Tahap 2 · Jalan (Pengantaran)';
+        stageDesc = 'Tandai siswa dalam manifest yang sudah turun di titik tujuan. Armada otomatis berstatus "Kembali ke sekolah" saat selesai.';
+        primaryBtnId = 'btn-stage-finish';
+        primaryBtnLabel = 'Selesai Pengantaran (Kembali ke Sekolah)';
+        primaryBtnCls = 'btn-success';
+      }
+    }
+
+    root.innerHTML = '<div class="col-gap">' +
+      '<div class="stat-strip" id="drv-stat-strip">' + buildStatsHtml(manifest) + '</div>' +
+
+      '<section class="card col-gap">' +
+        buildStageStepperHtml(stage) +
+        '<div class="toolbar-row">' +
+          '<div class="row-gap">' +
+            '<span class="badge badge-brand badge-xs">' + esc(isPagi ? 'PENJEMPUTAN (PAGI)' : 'PENGANTARAN (PULANG)') + '</span>' +
+            '<strong class="text-title-sm">' + esc(trip.labelManifest ? (trip.labelManifest + ' · ' + trip.namaRute) : trip.namaRute) + '</strong>' +
+            '<span class="badge badge-xs ' + (gpsReady ? 'badge-success' : 'badge-warning') + '" id="drv-gps-status">' + esc(lastGpsText) + '</span>' +
+          '</div>' +
+          '<div class="row-gap">' +
+            (canAddStudent ? '<button type="button" class="btn btn-secondary btn-compact" id="btn-add-manifest-student"><svg class="icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg><span>Tambah Siswa</span></button>' : '') +
+            (canScanQr ? '<button type="button" class="btn btn-secondary btn-compact" id="btn-drv-qr-scan"><svg class="icon-sm" aria-hidden="true"><use href="#i-qr"></use></svg><span>QR</span></button>' : '') +
+            '<button type="button" class="btn ' + primaryBtnCls + ' btn-sm" id="' + primaryBtnId + '">' + esc(primaryBtnLabel) + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="banner banner-info"><span><strong>' + esc(stageTitle) + ':</strong> ' + esc(stageDesc) + '</span></div>' +
+      '</section>' +
+
+      '<div class="mobile-subtabs" role="tablist" aria-label="Sub-tampilan Driver">' +
+        '<button type="button" class="mobile-subtab-btn" data-drv-pane="list" aria-selected="' + isList + '">Daftar Siswa (' + manifest.length + ')</button>' +
+        '<button type="button" class="mobile-subtab-btn" data-drv-pane="map" aria-selected="' + isMap + '">Peta Rute</button>' +
+      '</div>' +
+
+      '<div class="monitor-grid">' +
+        '<section id="drv-pane-list" class="card col-gap' + (isList ? '' : ' mobile-pane-hidden') + '">' +
+          '<div class="toolbar-row">' +
+            '<h2 class="text-title-sm" id="drv-manifest-title" style="margin:0;">Manifest (' + manifest.length + ')</h2>' +
+            '<input class="input" id="drv-search-student" placeholder="Cari nama / NIS / kelas…" value="' + esc(searchFilter) + '" style="flex:1;min-width:150px;max-width:250px;" aria-label="Cari siswa">' +
+          '</div>' +
+          '<div id="drv-student-list">' + buildStudentListHtml(trip) + '</div>' +
+        '</section>' +
+
+        '<section id="drv-pane-map" class="card col-gap' + (isMap ? '' : ' mobile-pane-hidden') + '">' +
+          '<div class="toolbar-row">' +
+            '<h2 class="text-title-sm" style="margin:0;">Peta Armada & Rumah Siswa</h2>' +
+            '<span class="text-caption muted">Ketuk kartu siswa untuk sorot</span>' +
+          '</div>' +
+          '<div class="map-box map-box-lg" id="drv-mini-map"></div>' +
+        '</section>' +
+      '</div>' +
+    '</div>';
+
+    bindStudentListEvents(root, trip);
+
+    if (window.innerWidth >= 768 || isMap) {
+      renderMiniMap(trip);
+    }
+
+    root.querySelectorAll('[data-drv-pane]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nextPane = btn.getAttribute('data-drv-pane');
+        mobileDrvPane = nextPane;
+        root.querySelectorAll('[data-drv-pane]').forEach(function (b) {
+          b.setAttribute('aria-selected', String(b.getAttribute('data-drv-pane') === nextPane));
+        });
+        const pList = document.getElementById('drv-pane-list');
+        const pMap = document.getElementById('drv-pane-map');
+        if (pList) pList.classList.toggle('mobile-pane-hidden', nextPane !== 'list');
+        if (pMap) pMap.classList.toggle('mobile-pane-hidden', nextPane !== 'map');
+        if (nextPane === 'map') {
+          setTimeout(function () { renderMiniMap(trip); }, 40);
+        }
+      });
+    });
+
+    document.getElementById('drv-search-student').addEventListener('input', function () {
+      searchFilter = this.value;
+      const listEl = document.getElementById('drv-student-list');
+      if (listEl) {
+        listEl.innerHTML = buildStudentListHtml(trip);
+        bindStudentListEvents(root, trip);
+      }
+    });
+
+    const addStuBtn = document.getElementById('btn-add-manifest-student');
+    if (addStuBtn) {
+      addStuBtn.addEventListener('click', function () {
+        openAddStudentToManifestDialog(root, trip);
+      });
+    }
+
+    const qrScanBtn = document.getElementById('btn-drv-qr-scan');
+    if (qrScanBtn) {
+      qrScanBtn.addEventListener('click', function () {
+        const target = (!isPagi && stage === 'JALAN') ? 'TURUN' : 'NAIK';
+        window.ShuttleVerify.openQrScannerDialog(trip.idTrip, target, function (res) {
+          const st = manifest.find(function (m) { return m.nis === res.nis; });
+          if (st) {
+            st.statusSiswa = res.log.Status_Siswa;
+            st.metodeVerifikasi = 'QR';
+          }
+          updateDriverPartialDom(root, trip);
+        });
+      });
+    }
+
+    const advanceBtn = document.getElementById('btn-stage-advance');
+    if (advanceBtn) {
+      advanceBtn.addEventListener('click', function () {
+        const executeAdvance = function () {
+          const nextCp = isPagi ? 'Jalan - Penjemputan Siswa' : 'Jalan - Pengantaran Siswa';
+          const mockRole = window.ShuttleApp.state.mockRole || '';
+          const curToken = window.ShuttleApp.getNavToken();
+          const lat = gpsCoords ? gpsCoords.lat : (trip.gps && trip.gps.lat ? trip.gps.lat : '');
+          const lng = gpsCoords ? gpsCoords.lng : (trip.gps && trip.gps.lng ? trip.gps.lng : '');
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Memasuki Tahap Jalan',
+            loadingDesc: nextCp,
+            task: function () { return window.ShuttleApp.api('apiUpdateCheckpoint', trip.idTrip, nextCp, lat, lng, mockRole); },
+            successTitle: 'Tahap Jalan Dimulai',
+            successDesc: nextCp,
+            autoCloseMs: 2000
+          }).then(function (cpRes) {
+            trip.checkpointSaatIni = nextCp;
+            trip.statusTrip = 'DALAM_PERJALANAN';
+            if (cpRes && cpRes.gps) trip.gps = cpRes.gps;
+            window.ShuttleApp.cache.invalidate('monitor');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'driver') return;
+            renderActiveTrip(root, trip);
+          }).catch(function () {});
+        };
+
+        if (!isPagi && stage === 'PERSIAPAN') {
+          const naikCount = manifest.filter(function (s) { return s.statusSiswa === 'NAIK'; }).length;
+          if (naikCount === 0) {
+            window.ShuttleApp.confirmDialog(
+              'Belum Ada Siswa Berstatus Naik',
+              'Belum ada siswa dalam manifest pengantaran yang ditandai Naik ke mobil. Tetap lanjut ke Tahap Jalan?',
+              'Ya, Lanjut Jalan',
+              'primary'
+            ).then(function (ok) { if (ok) executeAdvance(); });
+            return;
+          }
+        }
+        executeAdvance();
+      });
+    }
+
+    const finishBtn = document.getElementById('btn-stage-finish');
+    if (finishBtn) {
+      finishBtn.addEventListener('click', function () {
+        const mockRole = window.ShuttleApp.state.mockRole || '';
+        const curToken = window.ShuttleApp.getNavToken();
+
+        const finalizeTrip = function (force) {
+          window.ShuttleApp.runWithFeedback({
+            loadingTitle: 'Menyelesaikan Perjalanan',
+            loadingDesc: isPagi ? 'Menandai siswa tiba di sekolah…' : 'Mengubah status armada ke "Kembali ke sekolah"…',
+            task: function () { return window.ShuttleApp.api('apiEndTrip', trip.idTrip, '', force, mockRole); },
+            successTitle: isPagi ? 'Penjemputan Selesai' : 'Armada Kembali ke sekolah',
+            autoCloseMs: 2000
+          }).then(function (res) {
+            if (res && res.requiresConfirmation) {
+              window.ShuttleApp.confirmDialog(
+                'Masih Ada Siswa di Mobil',
+                res.message + ' Tandai turun semua dan ubah status armada menjadi "Kembali ke sekolah"?',
+                'Selesaikan & Kembali ke Sekolah',
+                'primary'
+              ).then(function (ok) {
+                if (ok) finalizeTrip(true);
+              });
+              return;
+            }
+            manifest.forEach(function (m) {
+              if (m.statusSiswa === 'NAIK') {
+                m.statusSiswa = 'TURUN';
+                m.waktuTurun = (res && res.waktuTiba) || new Date().toTimeString().slice(0, 8);
+              }
+            });
+            trip.statusTrip = 'SELESAI';
+            trip.waktuTiba = (res && res.waktuTiba) || new Date().toTimeString().slice(0, 8);
+            trip.checkpointSaatIni = isPagi ? 'Selesai - Tiba di Sekolah' : 'Kembali ke sekolah';
+            completedTripSummary = trip;
+            window.ShuttleApp.state.activeTrip = null;
+            window.ShuttleApp.cache.invalidate('monitor');
+            window.ShuttleApp.cache.invalidate('reports');
+            if (!window.ShuttleApp.isNavActive(curToken) || window.ShuttleApp.state.currentTab !== 'driver') return;
+            renderCompletedStageScreen(root, trip);
+          }).catch(function () {});
+        };
+
+        if (isPagi) {
+          window.ShuttleApp.confirmDialog(
+            'Selesaikan Sesi Penjemputan?',
+            'Sesi perjalanan manifest ini dinyatakan selesai. Seluruh siswa yang sudah naik di mobil akan ditandai tiba/turun di sekolah.',
+            'Ya, Selesai Penjemputan',
+            'primary'
+          ).then(function (ok) { if (ok) finalizeTrip(true); });
+        } else {
+          finalizeTrip(false);
+        }
+      });
+    }
+  }
+
+  function render(root, navToken) {
+    const token = navToken || window.ShuttleApp.getNavToken();
+    if (!window.ShuttleApp.isNavActive(token)) return Promise.resolve();
+    const trip = window.ShuttleApp.state.activeTrip;
+    if (trip && trip.statusTrip !== 'SELESAI') {
+      completedTripSummary = null;
+      renderActiveTrip(root, trip);
+    } else if (completedTripSummary) {
+      renderCompletedStageScreen(root, completedTripSummary);
+    } else {
+      renderStartTripScreen(root);
+    }
+    return Promise.resolve();
+  }
+
+  window.ShuttleDriver = {
+    render: render,
+    stopGpsLoop: stopGpsLoop
+  };
+})();
+</script>
